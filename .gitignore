@@ -1,0 +1,23 @@
+# Binaries
+*.exe
+*.o
+*.obj
+*.dll
+*.so
+*.bin
+
+# Build directories
+build/
+bin/
+obj/
+
+# VS Code / IDEs
+.vscode/
+.vs/
+*.user
+*.suo
+*.pdb
+
+# OS files
+Thumbs.db
+.DS_Store
