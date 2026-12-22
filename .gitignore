@@ -21,3 +21,12 @@ obj/
 # OS files
 Thumbs.db
 .DS_Store
+
+# Generated model checkpoints (keep original brain/ assets tracked)
+models/
+*.bin.bak
+
+# Python training cache
+__pycache__/
+*.pyc
+*.pt

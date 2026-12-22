@@ -4,6 +4,23 @@
 #include <cctype>
 #include <iostream>
 #include <sstream>
+#include <stdexcept>
+#include <limits>
+
+namespace {
+// Length-prefix the first symbol: whitespace is a valid BPE byte, not a delimiter.
+std::string pair_key(const std::string& left, const std::string& right) {
+    return std::to_string(left.size()) + ":" + left + right;
+}
+std::pair<std::string, std::string> split_pair(const std::string& key) {
+    auto colon = key.find(':');
+    if (colon == std::string::npos) throw std::runtime_error("Invalid BPE pair");
+    auto size = std::stoull(key.substr(0, colon));
+    if (size == 0 || size >= key.size() - colon - 1) throw std::runtime_error("Invalid BPE pair length");
+    return {key.substr(colon + 1, size), key.substr(colon + 1 + size)};
+}
+constexpr int vocab_format = -2;
+}
 
 BPETokenizer::BPETokenizer(int vocab_size)
     : vocab_size_(vocab_size), pad_token_id_(0), unk_token_id_(1),
@@ -23,6 +40,7 @@ BPETokenizer::BPETokenizer(int vocab_size)
 }
 
 void BPETokenizer::add_token(const std::string& token) {
+    if (token_to_id_.count(token)) return;
     int id = token_to_id_.size();
     token_to_id_[token] = id;
     id_to_token_[id] = token;
@@ -56,7 +74,10 @@ void BPETokenizer::train(const std::vector<std::string>& texts, int num_merges) 
         std::string best_pair;
         int max_count = 0;
         for (const auto& [pair, count] : pair_counts) {
-            if (count > max_count) {
+            auto [left, right] = split_pair(pair);
+            auto existing = token_to_id_.find(left + right);
+            if (existing != token_to_id_.end() && existing->second < 4) continue;
+            if (count > max_count || (count == max_count && pair < best_pair)) {
                 max_count = count;
                 best_pair = pair;
             }
@@ -65,9 +86,7 @@ void BPETokenizer::train(const std::vector<std::string>& texts, int num_merges) 
         if (max_count < 2) break;  // Stop if no pair occurs more than once
 
         // Split pair into tokens
-        size_t space_pos = best_pair.find(' ');
-        std::string token1 = best_pair.substr(0, space_pos);
-        std::string token2 = best_pair.substr(space_pos + 1);
+        auto [token1, token2] = split_pair(best_pair);
         std::string merged = token1 + token2;
 
         // Add merged token to vocabulary
@@ -110,7 +129,7 @@ std::unordered_map<std::string, int> BPETokenizer::count_pairs(
 
     for (const auto& seq : token_sequences) {
         for (size_t i = 0; i + 1 < seq.size(); i++) {
-            std::string pair = seq[i] + " " + seq[i+1];
+            std::string pair = pair_key(seq[i], seq[i+1]);
             pair_counts[pair]++;
         }
     }
@@ -123,9 +142,7 @@ std::vector<std::string> BPETokenizer::apply_merges(const std::vector<std::strin
 
     // Apply merges in order of priority
     for (const auto& merge : merges_) {
-        size_t space_pos = merge.pair.find(' ');
-        std::string token1 = merge.pair.substr(0, space_pos);
-        std::string token2 = merge.pair.substr(space_pos + 1);
+        auto [token1, token2] = split_pair(merge.pair);
 
         std::vector<std::string> new_result;
         for (size_t i = 0; i < result.size(); i++) {
@@ -194,10 +211,10 @@ int BPETokenizer::string_to_token(const std::string& token) const {
 void BPETokenizer::save(const std::string& path) const {
     std::ofstream file(path, std::ios::binary);
     if (!file) {
-        std::cerr << "[BPE] Error: Cannot save to " << path << "\n";
-        return;
+        throw std::runtime_error("Cannot save tokenizer: " + path);
     }
 
+    file.write(reinterpret_cast<const char*>(&vocab_format), sizeof(vocab_format));
     // Write vocab size
     int vocab_size = token_to_id_.size();
     file.write(reinterpret_cast<const char*>(&vocab_size), sizeof(vocab_size));
@@ -225,60 +242,47 @@ void BPETokenizer::save(const std::string& path) const {
         file.write(reinterpret_cast<const char*>(&merge.priority), sizeof(merge.priority));
     }
 
+    file.close();
+    if (!file) throw std::runtime_error("Failed to save tokenizer: " + path);
     std::cerr << "[BPE] Saved tokenizer to " << path << "\n";
 }
 
 void BPETokenizer::load(const std::string& path) {
     std::ifstream file(path, std::ios::binary);
-    if (!file) {
-        std::cerr << "[BPE] Error: Cannot load from " << path << "\n";
-        return;
-    }
-
-    token_to_id_.clear();
-    id_to_token_.clear();
-    merges_.clear();
-
-    // Read vocab size
-    int vocab_size;
-    file.read(reinterpret_cast<char*>(&vocab_size), sizeof(vocab_size));
-
-    // Read tokens
-    for (int i = 0; i < vocab_size; i++) {
-        int token_len;
-        file.read(reinterpret_cast<char*>(&token_len), sizeof(token_len));
-
-        std::string token(token_len, '\0');
-        file.read(&token[0], token_len);
-
-        int id;
-        file.read(reinterpret_cast<char*>(&id), sizeof(id));
-
+    if (!file) throw std::runtime_error("Cannot load tokenizer: " + path);
+    auto read_int = [&]() {
+        int value = 0;
+        if (!file.read(reinterpret_cast<char*>(&value), sizeof(value))) throw std::runtime_error("Truncated tokenizer: " + path);
+        return value;
+    };
+    auto read_string = [&]() {
+        int length = read_int();
+        if (length < 0 || length > 1024 * 1024) throw std::runtime_error("Invalid tokenizer symbol length");
+        std::string value(length, '\0');
+        if (!file.read(value.data(), length)) throw std::runtime_error("Truncated tokenizer: " + path);
+        return value;
+    };
+    int header = read_int();
+    if (header != vocab_format) throw std::runtime_error("Legacy or unsupported tokenizer; retrain in a new state directory");
+    int vocab_size = read_int();
+    if (vocab_size < 260 || vocab_size > 1000000) throw std::runtime_error("Invalid tokenizer vocabulary size");
+    token_to_id_.clear(); id_to_token_.clear(); merges_.clear();
+    for (int i = 0; i < vocab_size; ++i) {
+        auto token = read_string();
+        int id = read_int();
+        if (id < 0 || id >= vocab_size || token_to_id_.count(token) || id_to_token_.count(id))
+            throw std::runtime_error("Invalid or duplicate tokenizer ID");
         token_to_id_[token] = id;
         id_to_token_[id] = token;
     }
-
-    // Read merges
-    int num_merges;
-    file.read(reinterpret_cast<char*>(&num_merges), sizeof(num_merges));
-    for (int i = 0; i < num_merges; i++) {
-        Merge merge;
-
-        int pair_len;
-        file.read(reinterpret_cast<char*>(&pair_len), sizeof(pair_len));
-        merge.pair.resize(pair_len);
-        file.read(&merge.pair[0], pair_len);
-
-        int merged_len;
-        file.read(reinterpret_cast<char*>(&merged_len), sizeof(merged_len));
-        merge.merged.resize(merged_len);
-        file.read(&merge.merged[0], merged_len);
-
-        file.read(reinterpret_cast<char*>(&merge.priority), sizeof(merge.priority));
-
-        merges_.push_back(merge);
+    int count = read_int();
+    if (count < 0 || count > 1000000) throw std::runtime_error("Invalid tokenizer merge count");
+    for (int i = 0; i < count; ++i) {
+        Merge merge{read_string(), read_string(), read_int()};
+        auto [left, right] = split_pair(merge.pair);
+        if (left + right != merge.merged || !token_to_id_.count(left) || !token_to_id_.count(right) || !token_to_id_.count(merge.merged))
+            throw std::runtime_error("Invalid tokenizer merge");
+        merges_.push_back(std::move(merge));
     }
-
-    std::cerr << "[BPE] Loaded tokenizer from " << path
-              << " (vocab: " << token_to_id_.size() << ", merges: " << merges_.size() << ")\n";
+    std::cerr << "[BPE] Loaded tokenizer (vocab: " << token_to_id_.size() << ", merges: " << merges_.size() << ")\n";
 }

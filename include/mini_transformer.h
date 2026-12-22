@@ -120,6 +120,20 @@ private:
 
     Weights weights_;
 
+    // Canonical FP32 training/inference path. Legacy acceleration experiments are separate.
+    using Matrix = std::vector<std::vector<float>>;
+    struct ReferenceLayerCache {
+        Matrix input, q, k, v, attended, residual1, norm1, ff_pre, ff, residual2;
+        std::vector<Matrix> attention;
+    };
+    struct ParameterRow { std::string name; size_t row; std::vector<float>* values; };
+    std::vector<ParameterRow> parameter_rows();
+    Matrix reference_forward(const std::vector<int>& tokens, std::vector<ReferenceLayerCache>* caches = nullptr);
+    float reference_gradients(const std::vector<int>& tokens, const std::vector<int>& targets);
+    void apply_reference_gradients(float learning_rate);
+    friend struct ModelTestAccess;
+
+
     // Forward pass helpers
     std::vector<std::vector<float>> forward(
         const std::vector<int>& tokens,

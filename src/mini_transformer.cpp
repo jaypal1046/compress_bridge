@@ -15,9 +15,13 @@
 #include <mutex>
 #include <future>
 #include <vector>
+#include <stdexcept>
 
 MiniTransformer::MiniTransformer(const TransformerConfig& config)
     : config_(config) {
+    if (config_.vocab_size < 4 || config_.embedding_dim < 1 || config_.num_layers < 1 ||
+        config_.num_heads < 1 || config_.embedding_dim % config_.num_heads || config_.ff_dim < 1 || config_.max_seq_length < 1)
+        throw std::invalid_argument("Invalid transformer configuration");
     initialize_weights();
 }
 
@@ -665,6 +669,11 @@ std::vector<std::vector<float>> MiniTransformer::forward(
     MixedPrecision::MixedPrecisionOptimizer::PrecisionMode mode
 ) {
     using PMode = MixedPrecision::MixedPrecisionOptimizer::PrecisionMode;
+    if (tokens.empty() || tokens.size() > static_cast<size_t>(config_.max_seq_length))
+        throw std::invalid_argument("Input is empty or exceeds model context");
+    for (int token : tokens)
+        if (token < 0 || token >= config_.vocab_size) throw std::invalid_argument("Invalid input token");
+    if (mode == PMode::FP32 && !config_.use_flash_attention) return reference_forward(tokens);
     int seq_len = tokens.size();
 
     // Step 1: Convert embeddings to target precision (if not FP32)
@@ -896,17 +905,21 @@ std::vector<float> MiniTransformer::predict_next_with_cache(
 
 std::string MiniTransformer::generate(const std::string& prompt, BPETokenizer& tokenizer, int max_tokens, float temperature, int top_k) {
     std::vector<int> tokens = tokenizer.encode(prompt);
+    tokens.insert(tokens.begin(), tokenizer.get_bos_token());
+    if (tokens.size() >= static_cast<size_t>(config_.max_seq_length))
+        throw std::invalid_argument("Prompt exceeds model context");
+    const auto prompt_length = tokens.size();
     std::vector<int> history;
     for (int i = 0; i < max_tokens; i++) {
         if (tokens.size() >= (size_t)config_.max_seq_length) break;
-        std::vector<float> logits = predict_next(tokens);
-        int next_token = sample_top_p_top_k(logits, temperature, top_k, 0.9f, history);
+        std::vector<float> probabilities = predict_next(tokens);
+        int next_token = sample_top_p_top_k(probabilities, temperature, top_k, 0.9f, history);
         if (next_token == tokenizer.get_eos_token() || next_token == 0) break;
         tokens.push_back(next_token);
         history.push_back(next_token);
         if (history.size() > 15) history.erase(history.begin());
     }
-    return tokenizer.decode(tokens);
+    return tokenizer.decode(std::vector<int>(tokens.begin() + prompt_length, tokens.end()));
 }
 
 
@@ -1016,11 +1029,12 @@ void MiniTransformer::save(const std::string& path) const {
 
     std::ofstream out(path, std::ios::binary);
     if (!out) {
-        std::cerr << "[ERROR] Failed to open file for writing: " << path << "\n";
-        return;
+        throw std::runtime_error("Cannot save model: " + path);
     }
 
-    // Write config
+    // Version 3: true multi-head attention and complete parameter persistence.
+    const int version = -3;
+    out.write(reinterpret_cast<const char*>(&version), sizeof(version));
     out.write(reinterpret_cast<const char*>(&config_.vocab_size), sizeof(int));
     out.write(reinterpret_cast<const char*>(&config_.embedding_dim), sizeof(int));
     out.write(reinterpret_cast<const char*>(&config_.num_layers), sizeof(int));
@@ -1075,6 +1089,8 @@ void MiniTransformer::save(const std::string& path) const {
             out.write(reinterpret_cast<const char*>(layer.ff2_weight[i].data()),
                       config_.embedding_dim * sizeof(float));
         }
+        out.write(reinterpret_cast<const char*>(layer.ff1_bias.data()), config_.ff_dim * sizeof(float));
+        out.write(reinterpret_cast<const char*>(layer.ff2_bias.data()), config_.embedding_dim * sizeof(float));
         out.write(reinterpret_cast<const char*>(layer.ln1_gamma.data()),
                   config_.embedding_dim * sizeof(float));
         out.write(reinterpret_cast<const char*>(layer.ln1_beta.data()),
@@ -1086,6 +1102,7 @@ void MiniTransformer::save(const std::string& path) const {
     }
 
     out.close();
+    if (!out) throw std::runtime_error("Failed to save model: " + path);
     std::cerr << "[TRANSFORMER] Model saved successfully (" << path << ").\n";
 }
 
@@ -1094,10 +1111,12 @@ void MiniTransformer::load(const std::string& path) {
 
     std::ifstream in(path, std::ios::binary);
     if (!in) {
-        std::cerr << "[WARNING] Model file not found, using initialized weights.\n";
-        return;
+        throw std::runtime_error("Cannot open model: " + path);
     }
 
+    int version = 0;
+    in.read(reinterpret_cast<char*>(&version), sizeof(version));
+    if (!in || version != -3) throw std::runtime_error("Unsupported or legacy model checkpoint; use a fresh state directory");
     // Read and verify config
     int vocab_size, embedding_dim, num_layers, num_heads, ff_dim, max_seq_length;
     in.read(reinterpret_cast<char*>(&vocab_size), sizeof(int));
@@ -1107,10 +1126,10 @@ void MiniTransformer::load(const std::string& path) {
     in.read(reinterpret_cast<char*>(&ff_dim), sizeof(int));
     in.read(reinterpret_cast<char*>(&max_seq_length), sizeof(int));
 
-    if (vocab_size != config_.vocab_size || embedding_dim != config_.embedding_dim) {
-        std::cerr << "[ERROR] Model config mismatch!\n";
-        in.close();
-        return;
+    if (!in || vocab_size != config_.vocab_size || embedding_dim != config_.embedding_dim ||
+        num_layers != config_.num_layers || num_heads != config_.num_heads || ff_dim != config_.ff_dim ||
+        max_seq_length != config_.max_seq_length) {
+        throw std::runtime_error("Model configuration mismatch: " + path);
     }
 
     // Read token embeddings
@@ -1159,6 +1178,8 @@ void MiniTransformer::load(const std::string& path) {
             in.read(reinterpret_cast<char*>(layer.ff2_weight[i].data()),
                     config_.embedding_dim * sizeof(float));
         }
+        in.read(reinterpret_cast<char*>(layer.ff1_bias.data()), config_.ff_dim * sizeof(float));
+        in.read(reinterpret_cast<char*>(layer.ff2_bias.data()), config_.embedding_dim * sizeof(float));
         in.read(reinterpret_cast<char*>(layer.ln1_gamma.data()),
                 config_.embedding_dim * sizeof(float));
         in.read(reinterpret_cast<char*>(layer.ln1_beta.data()),
@@ -1169,6 +1190,7 @@ void MiniTransformer::load(const std::string& path) {
                 config_.embedding_dim * sizeof(float));
     }
 
+    if (!in) throw std::runtime_error("Truncated model: " + path);
     in.close();
     std::cerr << "[TRANSFORMER] Model loaded successfully.\n";
 }
@@ -1962,104 +1984,12 @@ float MiniTransformer::training_step(
 ) {
     using PMode = MixedPrecision::MixedPrecisionOptimizer::PrecisionMode;
 
-    // 1. Forward pass (cache activations for backward)
-    auto hidden = forward(tokens, mode);  // [seq_len, d_model]
-
-    // Cache for backward pass
-    cached_embeddings_ = hidden;
-
-    // Apply output projection: hidden [seq_len, d_model] × W_out [d_model, vocab] = logits [seq_len, vocab]
-    int seq_len = hidden.size();
-    int d_model = hidden[0].size();
-    int vocab_size = weights_.output_projection[0].size();
-
-    std::vector<std::vector<float>> logits(seq_len,
-        std::vector<float>(vocab_size, 0.0f));
-
-    for (int t = 0; t < seq_len; t++) {
-        for (int v = 0; v < vocab_size; v++) {
-            float sum = 0.0f;
-            for (int d = 0; d < d_model; d++) {
-                sum += hidden[t][d] * weights_.output_projection[d][v];
-            }
-            logits[t][v] = sum;
-        }
+    if (mode == PMode::FP32 && !config_.use_flash_attention) {
+        float loss = reference_gradients(tokens, targets);
+        apply_reference_gradients(learning_rate);
+        return loss;
     }
-
-    cached_final_output_ = logits;
-
-    // 2. Compute loss and output gradient
-    float total_loss = 0.0f;
-    int valid_targets = 0;
-
-    std::vector<std::vector<float>> output_grad(seq_len,
-        std::vector<float>(vocab_size, 0.0f));
-
-    for (size_t t = 0; t < std::min(targets.size(), (size_t)seq_len); t++) {
-        int target_token = targets[t];
-
-        // Skip if target is out of vocab
-        if (target_token < 0 || target_token >= vocab_size) {
-            continue;
-        }
-
-        // Softmax for probabilities
-        float max_val = *std::max_element(logits[t].begin(), logits[t].end());
-        std::vector<float> exp_vals(vocab_size);
-        float sum_exp = 0.0f;
-
-        for (int i = 0; i < vocab_size; i++) {
-            exp_vals[i] = std::exp(logits[t][i] - max_val);
-            sum_exp += exp_vals[i];
-        }
-
-        // Cross-entropy loss
-        float prob = exp_vals[target_token] / sum_exp;
-        total_loss -= std::log(prob + 1e-10f);
-        valid_targets++;
-
-        // Gradient: softmax - one_hot(target)
-        for (int i = 0; i < vocab_size; i++) {
-            output_grad[t][i] = (exp_vals[i] / sum_exp) - (i == target_token ? 1.0f : 0.0f);
-        }
-    }
-
-    // Average loss
-    float avg_loss = (valid_targets > 0) ? (total_loss / valid_targets) : 0.0f;
-
-    // Apply loss scaling for FP16
-    float loss_scale = (mode == PMode::FP16) ? 1024.0f : 1.0f;
-    for (auto& row : output_grad) {
-        for (float& grad : row) {
-            grad *= loss_scale;
-        }
-    }
-
-    // 3. Backward pass
-    backward(output_grad, mode);
-
-    // 4. Unscale gradients
-    for (auto& [name, grad] : gradients_) {
-        for (auto& row : grad) {
-            for (float& g : row) {
-                g /= loss_scale;
-            }
-        }
-    }
-
-    // 5. Update weights (simple gradient descent)
-    if (gradients_.count("output_projection") > 0) {
-        auto& grad = gradients_["output_projection"];
-        for (size_t i = 0; i < weights_.output_projection.size() && i < grad.size(); i++) {
-            for (size_t j = 0; j < weights_.output_projection[i].size() && j < grad[i].size(); j++) {
-                weights_.output_projection[i][j] -= learning_rate * grad[i][j];
-            }
-        }
-    }
-
-    // TODO: Update other weight matrices (attention, feedforward) - Day 6
-
-    return avg_loss;
+    throw std::invalid_argument("Full-gradient training currently supports only FP32 without experimental Flash Attention");
 }
 
 void MiniTransformer::backward(
@@ -2184,57 +2114,47 @@ const float* MiniTransformer::get_embedding(int token) const {
 }
 
 float MiniTransformer::calculate_sequence_loss(const std::vector<int>& tokens, const std::vector<int>& targets) {
-    auto logits = forward(tokens);
-    float total_loss = 0;
-    
-    for (size_t i = 0; i < std::min(logits.size(), targets.size()); i++) {
-        // Cross Entropy: -log(softmax(logits[i][targets[i]]))
-        float sum_exp = 1e-9f;
-        for (float l : logits[i]) sum_exp += std::exp(l);
-        
-        int target_idx = targets[i];
-        if (target_idx < 0 || target_idx >= static_cast<int>(logits[i].size())) continue;
-        
-        float target_logit = logits[i][target_idx];
-        total_loss += - (target_logit - std::log(sum_exp));
+    if (tokens.empty() || tokens.size() != targets.size() || tokens.size() > static_cast<size_t>(config_.max_seq_length))
+        throw std::invalid_argument("Invalid next-token sequence length");
+    auto hidden = forward(tokens);
+    double total_loss = 0.0;
+    for (size_t t = 0; t < targets.size(); ++t) {
+        if (targets[t] < 0 || targets[t] >= config_.vocab_size)
+            throw std::invalid_argument("Invalid target token");
+        std::vector<float> logits(config_.vocab_size, 0.0f);
+        for (int d = 0; d < config_.embedding_dim; ++d)
+            for (int v = 0; v < config_.vocab_size; ++v)
+                logits[v] += hidden[t][d] * weights_.output_projection[d][v];
+        const float max_logit = *std::max_element(logits.begin(), logits.end());
+        double sum_exp = 0;
+        for (float logit : logits) sum_exp += std::exp(logit - max_logit);
+        total_loss += max_logit - logits[targets[t]] + std::log(sum_exp);
     }
-    
-    return total_loss / std::max(1ULL, static_cast<unsigned long long>(targets.size()));
+    return static_cast<float>(total_loss / targets.size());
 }
-int MiniTransformer::sample_top_p_top_k(const std::vector<float>& logits, float temperature, int k, float p, const std::vector<int>& history) {
-    std::vector<std::pair<float, int>> probs;
-    float sum_exp = 1e-9f;
-    float max_logit = *std::max_element(logits.begin(), logits.end());
-
-    // 1. Temperature & Repetition Penalty
-    for (int i = 0; i < (int)logits.size(); i++) {
-        float l = logits[i] / std::max(temperature, 1e-6f);
-        for (int h : history) { if (i == h) { l -= 2.0f; break; } }
-        float e = std::exp(l - max_logit);
-        probs.push_back({e, i});
-        sum_exp += e;
+int MiniTransformer::sample_top_p_top_k(const std::vector<float>& probabilities, float temperature, int k, float p, const std::vector<int>& history) {
+    if (probabilities.empty()) throw std::invalid_argument("No token probabilities");
+    std::vector<std::pair<float, int>> ranked;
+    for (size_t i = 0; i < probabilities.size(); ++i) {
+        if (i == 0 || i == 2) continue; // PAD and BOS are not generated.
+        float score = std::log(std::max(probabilities[i], 1e-30f)) / std::max(temperature, 1e-6f);
+        if (std::find(history.begin(), history.end(), static_cast<int>(i)) != history.end()) score -= 2.0f;
+        ranked.emplace_back(score, static_cast<int>(i));
     }
-
-    // 2. Normalize and Sort
-    for (auto& pair : probs) pair.first /= sum_exp;
-    std::sort(probs.rbegin(), probs.rend());
-
-    // 3. Top-P/Top-K Nucleus Sampling
-    float cumulative_p = 0.0f;
-    int last_idx = 0;
-    for (int i = 0; i < (int)probs.size(); i++) {
-        cumulative_p += probs[i].first;
-        last_idx = i;
-        if (cumulative_p >= p || (k > 0 && i >= k)) break;
+    std::sort(ranked.rbegin(), ranked.rend());
+    if (ranked.empty()) return 0;
+    if (temperature <= 0.0f) return ranked.front().second;
+    if (k > 0 && ranked.size() > static_cast<size_t>(k)) ranked.resize(k);
+    const float max_score = ranked.front().first;
+    double sum = 0;
+    for (auto& item : ranked) { item.first = std::exp(item.first - max_score); sum += item.first; }
+    double cumulative = 0;
+    size_t count = 0;
+    do { cumulative += ranked[count++].first; } while (count < ranked.size() && cumulative / sum < p);
+    double draw = (static_cast<double>(std::rand()) / RAND_MAX) * cumulative;
+    for (size_t i = 0; i < count; ++i) {
+        draw -= ranked[i].first;
+        if (draw <= 0) return ranked[i].second;
     }
-    
-    // 4. Final Selection
-    float r = (float)rand() / RAND_MAX;
-    float current_p = 0.0f;
-    for (int i = 0; i <= last_idx; i++) {
-        current_p += (probs[i].first / cumulative_p);
-        if (r <= current_p) return probs[i].second;
-    }
-    return probs[0].second;
+    return ranked[count - 1].second;
 }
-

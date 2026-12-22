@@ -1,0 +1,18 @@
+# Runs only in CTest's build workspace; no legacy or user checkpoint is touched.
+string(RANDOM LENGTH 12 ALPHABET 0123456789abcdef suffix)
+set(state "${CMAKE_CURRENT_BINARY_DIR}/cli-test-${suffix}")
+function(run expected)
+    execute_process(COMMAND "${BRAIN}" ${ARGN} RESULT_VARIABLE result OUTPUT_VARIABLE output ERROR_VARIABLE error INPUT_FILE "${CMAKE_CURRENT_BINARY_DIR}/cli-input.txt")
+    if(NOT "${result}" STREQUAL "${expected}")
+        message(FATAL_ERROR "Expected exit ${expected}, got ${result}: ${output}\n${error}")
+    endif()
+endfunction()
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/cli-input.txt" "Hello\nexit\n")
+run(1 --state "${state}")
+run(0 --train --tiny --data "${CORPUS}" --state "${state}" --steps 5 --merges 16)
+run(0 --tiny --state "${state}")
+run(0 --train --tiny --data "${CORPUS}" --state "${state}" --steps 2)
+run(1 --state "${state}")
+# A truncated checkpoint must be rejected, not silently treated as trained.
+file(WRITE "${state}/weights.bin" "truncated")
+run(1 --tiny --state "${state}")

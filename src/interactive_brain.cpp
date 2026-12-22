@@ -1,195 +1,152 @@
-#include "rlhf.h"
 #include "mini_transformer.h"
-#include "satellite_scanner.h"
-#include "knowledge_bridge.h"
-#include "knowledge_store.h"
-#include "lattice_quantizer.h"
-#include "bpe_tokenizer.h"
+#include "next_token.h"
+#include <algorithm>
+#include <cmath>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <random>
+#include <stdexcept>
 #include <string>
 #include <vector>
-#include <fstream>
-#include <sstream>
-#include <cmath>
-#include <algorithm>
-#include <random>
-#include <map>
-#include <filesystem>
 
 namespace fs = std::filesystem;
 
-struct BrainConfig {
-    int vocab_size;
-    int embedding_dim;
-    int num_layers;
-    int num_heads;
-    float best_alignment;
-
-    void save(const std::string& path) {
-        std::ofstream f(path, std::ios::binary);
-        f.write((char*)this, sizeof(BrainConfig));
-    }
-    bool load(const std::string& path) {
-        std::ifstream f(path, std::ios::binary);
-        if (!f.good()) return false;
-        f.read((char*)this, sizeof(BrainConfig));
-        return true;
-    }
+namespace {
+struct Options {
+    bool train = false;
+    bool tiny = false;
+    int steps = 100;
+    int merges = 256;
+    fs::path data = "brain_data";
+    fs::path state = "models/v3";
 };
 
-void ingest_directory(const std::string& path, std::vector<std::string>& corpus) {
-    if (!fs::exists(path)) return;
-    std::cout << "[SYSTEM] Scanning: " << path << "..." << std::endl;
-    int count = 0;
-    for (const auto& entry : fs::recursive_directory_iterator(path)) {
-        if (entry.is_regular_file()) {
-            count++;
-            if (count % 100 == 0) std::cout << "   [SCAN] Found " << count << " files..." << std::flush << "\r";
-            
-            std::string ext = entry.path().extension().string();
-            if (ext == ".json") {
-                auto facts = rlhf::load_json_array(entry.path().string());
-                for (const auto& f : facts) corpus.push_back(f);
-            } else if (ext == ".txt" || ext == ".md" || ext == ".cpp" || ext == ".h") {
-                std::ifstream f(entry.path());
-                std::string line;
-                while (std::getline(f, line)) if (!line.empty()) corpus.push_back(line);
-            }
-        }
+void usage() {
+    std::cout << "Compress Bridge - experimental independent language model\n"
+              << "Usage: interactive_brain [--train] [--tiny] [--steps N] [--merges N]\n"
+              << "       [--data PATH] [--state PATH]\n"
+              << "Run from the repository root. Train first; inference never trains automatically.\n";
+}
+
+int positive_int(const std::string& value, bool allow_zero = false) {
+    std::size_t end = 0;
+    int n = std::stoi(value, &end);
+    if (end != value.size() || n < (allow_zero ? 0 : 1)) throw std::invalid_argument("Invalid number: " + value);
+    return n;
+}
+
+Options parse(int argc, char** argv) {
+    Options opts;
+    for (int i = 1; i < argc; ++i) {
+        std::string arg = argv[i];
+        if (arg == "--train") opts.train = true;
+        else if (arg == "--tiny") opts.tiny = true;
+        else if (arg == "--steps" || arg == "--merges" || arg == "--data" || arg == "--state") {
+            if (i + 1 == argc) throw std::invalid_argument("Missing value for " + arg);
+            std::string value = argv[++i];
+            if (arg == "--steps") opts.steps = positive_int(value);
+            else if (arg == "--merges") opts.merges = positive_int(value, true);
+            else if (arg == "--data") opts.data = value;
+            else opts.state = value;
+        } else throw std::invalid_argument("Unknown option: " + arg);
     }
-    std::cout << "\n[SYSTEM] Ingestion complete. Total files: " << count << std::endl;
+    return opts;
 }
 
-bool does_file_exist(const std::string& name) {
-    std::ifstream f(name.c_str());
-    return f.good();
-}
-
-int main(int argc, char* argv[]) {
-    bool force_train = (argc > 1 && std::string(argv[1]) == "--train");
-
-    std::cout << "===============================================" << std::endl;
-    std::cout << " TERRALENS: WEIGHTED TIER ENGINE (v6.5)" << std::endl;
-    std::cout << " Grammar Glue | Priority Sync Active" << std::endl;
-    std::cout << "===============================================\n" << std::endl;
-
+std::vector<std::string> load_corpus(const fs::path& path) {
+    std::vector<fs::path> files;
+    if (fs::is_regular_file(path)) files.push_back(path);
+    else if (fs::is_directory(path)) {
+        for (const auto& entry : fs::recursive_directory_iterator(path)) {
+            if (!entry.is_regular_file()) continue;
+            auto ext = entry.path().extension();
+            if (ext == ".txt" || ext == ".md" || ext == ".json") files.push_back(entry.path());
+        }
+    } else throw std::runtime_error("Corpus not found: " + path.string());
+    std::sort(files.begin(), files.end());
     std::vector<std::string> corpus;
-    ingest_directory("../brain_data", corpus);
-    
-    std::vector<size_t> fact_indices;
-    std::vector<size_t> grammar_indices;
-    std::vector<size_t> foundation_indices;
-    
-    std::cout << "[SYSTEM] Sorting corpus via Zero-Copy Indexing..." << std::endl;
-    for(size_t i = 0; i < corpus.size(); i++) {
-        if (i % 100000 == 0) std::cout << "   [PROCESS] Mapping " << i << " lines..." << std::flush << "\r";
-        const auto& s = corpus[i];
-        if (s.find("Q:") != std::string::npos) fact_indices.push_back(i);
-        else if (s.find(".") != std::string::npos && s.length() < 50) grammar_indices.push_back(i);
-        else foundation_indices.push_back(i);
+    for (const auto& file : files) {
+        std::ifstream in(file);
+        if (!in) throw std::runtime_error("Cannot read " + file.string());
+        std::string line;
+        while (std::getline(in, line)) if (line.find_first_not_of(" \t\r\n") != std::string::npos) corpus.push_back(line);
     }
-    std::cout << "\n[SYSTEM] Indexing complete. Facts: " << fact_indices.size() << " | Grammar: " << grammar_indices.size() << std::endl;
+    if (corpus.empty()) throw std::runtime_error("Corpus is empty");
+    std::cout << "Corpus: " << files.size() << " files, " << corpus.size() << " nonempty lines\n";
+    return corpus;
+}
 
-    std::cout << "[SYSTEM] Initializing BPE Tokenizer..." << std::endl;
-    BPETokenizer tokenizer(32000);
-    if (fs::exists("semantic_vocab.bin")) {
-        std::cout << "[SYSTEM] Loading existing vocabulary..." << std::endl;
-        tokenizer.load("semantic_vocab.bin");
-    } else {
-        std::cout << "[SYSTEM] Training BPE Tokenizer (5000 merges)..." << std::endl;
-        tokenizer.train(corpus, 5000); 
-        tokenizer.save("semantic_vocab.bin");
-    }
+TransformerConfig make_config(const Options& opts, const BPETokenizer& tokenizer) {
+    TransformerConfig c;
+    c.vocab_size = tokenizer.vocab_size();
+    c.embedding_dim = opts.tiny ? 32 : 256;
+    c.num_layers = opts.tiny ? 1 : 4;
+    c.num_heads = opts.tiny ? 4 : 8;
+    c.ff_dim = c.embedding_dim * 4;
+    c.max_seq_length = opts.tiny ? 32 : 128;
+    return c;
+}
 
-    BrainConfig b_config;
-    b_config.vocab_size = tokenizer.vocab_size() + 10;
-    b_config.embedding_dim = 256;
-    b_config.num_layers = 4;
-    b_config.num_heads = 8;
-    b_config.best_alignment = 0.0f;
+} // namespace
 
-    std::string weight_path = "brain_weights.bin";
-    std::string config_path = "brain_config.bin";
-    
-    std::cout << "[SYSTEM] Synchronizing Brain Config..." << std::endl;
-    if (fs::exists(config_path)) {
-        if (b_config.load(config_path)) {
-            std::cout << "[SUCCESS] Config synchronized. Vocabulary: " << b_config.vocab_size << std::endl;
-        } else {
-            std::cout << "[WARNING] Config mismatch. Re-calibrating for BPE..." << std::endl;
+int main(int argc, char** argv) {
+    try {
+        if (argc == 2 && (std::string(argv[1]) == "--help" || std::string(argv[1]) == "-h")) {
+            usage(); return 0;
         }
-    }
-
-    TransformerConfig config;
-    config.vocab_size = b_config.vocab_size;
-    config.embedding_dim = b_config.embedding_dim;
-    config.num_layers = b_config.num_layers;
-    config.num_heads = b_config.num_heads;
-    MiniTransformer model(config);
-    
-    if (fs::exists("brain_weights.bin")) {
-        std::cout << "[SYSTEM] Loading existing memory..." << std::endl;
-        try {
-            model.load("brain_weights.bin");
-            std::cout << "[SUCCESS] 13M parameters synchronized." << std::endl;
-        } catch (...) {
-            std::cout << "[WARNING] Memory corrupted. Attempting backup..." << std::endl;
-            try { model.load("brain_weights.bin.bak"); } catch(...) { std::cout << "[CRITICAL] Memory lost." << std::endl; }
+        auto opts = parse(argc, argv);
+        auto vocab = opts.state / "tokenizer.bin";
+        auto weights = opts.state / "weights.bin";
+        const bool resume = fs::exists(weights) && fs::exists(vocab);
+        if (fs::exists(weights) != fs::exists(vocab)) throw std::runtime_error("Incomplete checkpoint in " + opts.state.string());
+        if (!opts.train && !resume) throw std::runtime_error("No trained checkpoint. Run with --train first.");
+        std::vector<std::string> corpus;
+        if (opts.train) corpus = load_corpus(opts.data);
+        BPETokenizer tokenizer(32000);
+        if (resume) tokenizer.load(vocab.string());
+        else tokenizer.train(corpus, opts.merges);
+        auto config = make_config(opts, tokenizer);
+        MiniTransformer model(config);
+        if (resume) model.load(weights.string());
+        if (opts.train) {
+            std::cout << "Training next-token prediction (full FP32 backpropagation), " << opts.steps << " updates.\n";
+            std::mt19937 rng(42);
+            std::uniform_int_distribution<std::size_t> pick(0, corpus.size() - 1);
+            double total_loss = 0;
+            for (int step = 1; step <= opts.steps; ++step) {
+                auto tokens = tokenizer.encode(corpus[pick(rng)]);
+                tokens.insert(tokens.begin(), tokenizer.get_bos_token());
+                tokens.push_back(tokenizer.get_eos_token());
+                auto examples = next_token_examples(tokens, config.max_seq_length);
+                std::uniform_int_distribution<std::size_t> choose(0, examples.size() - 1);
+                const auto& sample = examples[choose(rng)];
+                float loss = model.training_step(sample.input, sample.target, 0.01f);
+                if (!std::isfinite(loss)) throw std::runtime_error("Non-finite training loss; checkpoint not saved");
+                total_loss += loss;
+                if (step == 1 || step % 10 == 0 || step == opts.steps)
+                    std::cout << "Step " << step << '/' << opts.steps << " | mean train loss: " << total_loss / step << '\n';
+            }
+            fs::create_directories(opts.state);
+            tokenizer.save(vocab.string());
+            model.save(weights.string());
+            std::cout << "Training complete: " << opts.state.string() << '\n';
+            return 0;
         }
-    }
-
-    if (force_train) {
-        std::cout << "[SYSTEM] Starting 10,000-Step Deep Lock Sync..." << std::endl;
-        float current_best = b_config.best_alignment;
-        for (int iter = 0; iter < 10000; iter++) {
-            float total_loss = 0; int samples = 0;
-            
-            for (int i = 0; i < 70; i++) {
-                if (grammar_indices.empty()) break;
-                auto tokens = tokenizer.encode(corpus[grammar_indices[rand() % grammar_indices.size()]]);
-                if (tokens.size() < 2) continue;
-                total_loss += model.training_step(tokens, tokens, 5e-3f);
-                samples++;
+        std::cout << "Experimental local text continuation. Type exit to quit.\n";
+        std::string prompt;
+        while (std::cout << "\n> " && std::getline(std::cin, prompt)) {
+            if (prompt == "exit" || prompt == "quit") break;
+            if (prompt.empty()) continue;
+            try {
+                std::cout << model.generate(prompt, tokenizer, 50, 0.7f, 40) << '\n';
+            } catch (const std::invalid_argument& e) {
+                std::cerr << e.what() << '\n';
             }
-            
-            for (int i = 0; i < 25; i++) {
-                if (fact_indices.empty()) break;
-                auto tokens = tokenizer.encode(corpus[fact_indices[rand() % fact_indices.size()]]);
-                if (tokens.size() < 2) continue;
-                total_loss += model.training_step(tokens, tokens, 8e-3f);
-                samples++;
-            }
-
-            for (int i = 0; i < 5; i++) {
-                if (foundation_indices.empty()) break;
-                auto tokens = tokenizer.encode(corpus[foundation_indices[rand() % foundation_indices.size()]]);
-                if (tokens.size() < 2) continue;
-                total_loss += model.training_step(tokens, tokens, 1e-3f);
-                samples++;
-            }
-
-            if (samples == 0) continue;
-            float alignment = (1.0f - (total_loss / samples / 10.0f)) * 100.0f;
-            if (alignment > current_best && !std::isnan(alignment)) {
-                current_best = alignment;
-                model.save(weight_path);
-                b_config.best_alignment = current_best;
-                b_config.save(config_path);
-            }
-            if (iter % 100 == 0) std::cout << "   [Priority Sync] Alignment: " << alignment << "%" << std::endl;
         }
+        return 0;
+    } catch (const std::exception& e) {
+        std::cerr << "Error: " << e.what() << '\n';
+        return 1;
     }
-
-    while (true) {
-        std::string user_input;
-        std::cout << "\n[USER]: ";
-        std::getline(std::cin, user_input);
-        if (user_input == "exit" || user_input == "quit") break;
-
-        std::cout << "[ASSISTANT]: ";
-        std::string response = model.generate(user_input, tokenizer, 50, 0.7f, 40);
-        std::cout << response << std::endl;
-    }
-
-    return 0;
 }
