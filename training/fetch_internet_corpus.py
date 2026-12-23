@@ -12,14 +12,15 @@ Pure Python stdlib (no required pip installs). Supports:
 - Frozen validation set reuse (--reuse-validation PATH) so loss is comparable across nights.
 """
 import argparse
+import gc
 import hashlib
-import io
 import json
 import os
 import random
 import re
 import shutil
 import tarfile
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -205,36 +206,44 @@ def fetch_wikipedia(random_count, seed, include_seeds=True, host="en.wikipedia.o
 def fetch_github_docs(name, max_chunks, seed, github_token=None):
     spec = DOC_SOURCES[name]
     url = f"https://codeload.github.com/{spec['repo']}/tar.gz/refs/heads/{spec['branch']}"
-    headers = {"Authorization": f"Bearer {github_token}"} if github_token else None
-    print(f"[{name}] downloading {spec['repo']} ({spec['branch']})...", flush=True)
-    data = http_get(url, headers=headers, timeout=120)
+    headers = {"User-Agent": USER_AGENT}
+    if github_token:
+        headers["Authorization"] = f"Bearer {github_token}"
+    print(f"[{name}] streaming {spec['repo']} ({spec['branch']}) to temp file...", flush=True)
     lines = []
     files_read = 0
-    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tf:
-        members = []
-        for m in tf.getmembers():
-            if not m.isfile() or m.size < 120 or m.size > 400_000:
-                continue
-            parts = m.name.split("/", 1)
-            if len(parts) < 2:
-                continue
-            rel = parts[1]
-            if any(rel.startswith(p) for p in spec["prefixes"]) and rel.lower().endswith(spec["exts"]):
-                members.append(m)
-        rng = random.Random(seed)
-        rng.shuffle(members)
-        for m in members:
-            fh = tf.extractfile(m)
-            if fh is None:
-                continue
-            raw = fh.read().decode("utf-8", errors="ignore")
-            is_rst = m.name.lower().endswith(".rst")
-            doc_chunks = chunk_to_lines(clean_text(raw, is_rst=is_rst))
-            if doc_chunks:
-                files_read += 1
-                lines.extend(doc_chunks)
-                if len(lines) >= max_chunks:
-                    break
+    # Stream directly to a self-deleting temp file to avoid holding full tarballs in RAM.
+    req = urllib.request.Request(url, headers=headers)
+    with tempfile.TemporaryFile() as tmp_tar:
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            shutil.copyfileobj(resp, tmp_tar, length=256 * 1024)
+        tmp_tar.seek(0)
+        with tarfile.open(fileobj=tmp_tar, mode="r:gz") as tf:
+            members = []
+            for m in tf.getmembers():
+                if not m.isfile() or m.size < 120 or m.size > 400_000:
+                    continue
+                parts = m.name.split("/", 1)
+                if len(parts) < 2:
+                    continue
+                rel = parts[1]
+                if any(rel.startswith(p) for p in spec["prefixes"]) and rel.lower().endswith(spec["exts"]):
+                    members.append(m)
+            rng = random.Random(seed)
+            rng.shuffle(members)
+            for m in members:
+                fh = tf.extractfile(m)
+                if fh is None:
+                    continue
+                raw = fh.read().decode("utf-8", errors="ignore")
+                is_rst = m.name.lower().endswith(".rst")
+                doc_chunks = chunk_to_lines(clean_text(raw, is_rst=is_rst))
+                if doc_chunks:
+                    files_read += 1
+                    lines.extend(doc_chunks)
+                    if len(lines) >= max_chunks:
+                        break
+    gc.collect()
     if len(lines) > max_chunks:
         lines = lines[:max_chunks]
     return lines, {

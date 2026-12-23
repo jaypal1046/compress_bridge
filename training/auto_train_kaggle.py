@@ -37,7 +37,7 @@ WIKI_ARTICLES = int(os.environ.get("CB_WIKI_ARTICLES", "120"))
 MAX_CHUNKS = int(os.environ.get("CB_MAX_CHUNKS_PER_SOURCE", "2000"))
 TINYSTORIES = int(os.environ.get("CB_INCLUDE_TINYSTORIES", "0"))
 USE_CURRICULUM = os.environ.get("CB_USE_CURRICULUM", "1") == "1"
-PUSH_RESULTS = os.environ.get("CB_PUSH_RESULTS", "0") == "1"
+PUSH_RESULTS = os.environ.get("CB_PUSH_RESULTS", "1") == "1"
 SYNC_DATASET = os.environ.get("CB_SYNC_DATASET", "1") == "1"
 SMOKE = os.environ.get("CB_SMOKE", "0") == "1"
 
@@ -173,6 +173,17 @@ def sync_checkpoint_dataset(output: Path):
         print(f"Synced private checkpoint dataset: {CHECKPOINT_DATASET}", flush=True)
 
 
+def safe_remove(path: Path, label: str = ""):
+    if not path.exists():
+        return
+    if path.is_dir():
+        shutil.rmtree(path, ignore_errors=True)
+    else:
+        path.unlink(missing_ok=True)
+    if label:
+        print(f"[cleanup] deleted {label} ({path})", flush=True)
+
+
 def main():
     gh_token = get_secret("GITHUB_TOKEN", "GH_TOKEN", "github_token", "GITHUB_PAT")
     if gh_token:
@@ -189,164 +200,176 @@ def main():
     tokens = work_root / "tokens"
     work_root.mkdir(parents=True, exist_ok=True)
 
-    commit = clone_repo(repo, gh_token)
-    (output / "source_revision.txt").write_text(commit + "\n", encoding="utf-8")
+    try:
+        commit = clone_repo(repo, gh_token)
+        (output / "source_revision.txt").write_text(commit + "\n", encoding="utf-8")
 
-    # Load Flutter-style learning event loop module from cloned repo.
-    sys.path.insert(0, str(repo / "training"))
-    import learning_loop
+        # Load Flutter-style learning event loop module from cloned repo.
+        sys.path.insert(0, str(repo / "training"))
+        import learning_loop
 
-    # Locate prior checkpoint state (Day 2+ resumes seamlessly).
-    prior_ckpt = find_prior_file("last.pt")
-    prior_tok = find_prior_file("tokenizer.bin")
-    prior_val = find_prior_file("validation.txt")
-    prior_loop = find_prior_file("curriculum_state.json")
-    prior_seen = find_prior_file("seen_hashes.txt")
-    if prior_ckpt and not prior_tok:
-        raise RuntimeError("Found last.pt without tokenizer.bin — refusing to train with mismatched token IDs.")
-    print(f"Prior state: ckpt={prior_ckpt}, tokenizer={prior_tok}, val={prior_val}, loop={prior_loop}, seen={prior_seen}", flush=True)
+        # Locate prior checkpoint state (Day 2+ resumes seamlessly).
+        prior_ckpt = find_prior_file("last.pt")
+        prior_tok = find_prior_file("tokenizer.bin")
+        prior_val = find_prior_file("validation.txt")
+        prior_loop = find_prior_file("curriculum_state.json")
+        prior_seen = find_prior_file("seen_hashes.txt")
+        if prior_ckpt and not prior_tok:
+            raise RuntimeError("Found last.pt without tokenizer.bin — refusing to train with mismatched token IDs.")
+        print(f"Prior state: ckpt={prior_ckpt}, tokenizer={prior_tok}, val={prior_val}, loop={prior_loop}, seen={prior_seen}", flush=True)
 
-    # Pre-tick microtask: choose active event stage from the curriculum queue.
-    loop_state = learning_loop.load_state(prior_loop)
-    stage = learning_loop.current_stage(loop_state)
-    do_rollback = bool(loop_state.get("rollback_next", False))
-    lr_scale = float(loop_state.get("lr_scale", 1.0))
-    if USE_CURRICULUM and not SMOKE:
-        run_sources = stage["sources"]
-        run_wiki = stage["wiki_articles"]
-        run_chunks = stage["max_chunks_per_source"]
-        run_tinystories = stage["include_tinystories"]
-        run_qa = stage.get("include_qa", 0)
-        run_lr = f"{float(stage['lr']) * lr_scale:.6g}"
-        run_batch = stage["batch_size"]
-        print(f"[event-loop] Tick #{loop_state['tick'] + 1} -> Stage {stage['order']}: {stage['name']} ({stage['id']}) | lr={run_lr} (scale={lr_scale}) | rollback={do_rollback}", flush=True)
-    else:
-        run_sources = "wikipedia" if SMOKE else SOURCES
-        run_wiki = 15 if SMOKE else WIKI_ARTICLES
-        run_chunks = 50 if SMOKE else MAX_CHUNKS
-        run_tinystories = 0 if SMOKE else TINYSTORIES
-        run_qa = 0
-        run_lr = LR
-        run_batch = 4 if SMOKE else BATCH_SIZE
+        # Pre-tick microtask: choose active event stage from the curriculum queue.
+        loop_state = learning_loop.load_state(prior_loop)
+        stage = learning_loop.current_stage(loop_state)
+        do_rollback = bool(loop_state.get("rollback_next", False))
+        lr_scale = float(loop_state.get("lr_scale", 1.0))
+        if USE_CURRICULUM and not SMOKE:
+            run_sources = stage["sources"]
+            run_wiki = stage["wiki_articles"]
+            run_chunks = stage["max_chunks_per_source"]
+            run_tinystories = stage["include_tinystories"]
+            run_qa = stage.get("include_qa", 0)
+            run_lr = f"{float(stage['lr']) * lr_scale:.6g}"
+            run_batch = stage["batch_size"]
+            print(f"[event-loop] Tick #{loop_state['tick'] + 1} -> Stage {stage['order']}: {stage['name']} ({stage['id']}) | lr={run_lr} (scale={lr_scale}) | rollback={do_rollback}", flush=True)
+        else:
+            run_sources = "wikipedia" if SMOKE else SOURCES
+            run_wiki = 15 if SMOKE else WIKI_ARTICLES
+            run_chunks = 50 if SMOKE else MAX_CHUNKS
+            run_tinystories = 0 if SMOKE else TINYSTORIES
+            run_qa = 0
+            run_lr = LR
+            run_batch = 4 if SMOKE else BATCH_SIZE
 
-    # Day 1 only: seed the shared tokenizer.bin + frozen validation.txt across ALL sources
-    # so every stage uses identical token IDs and apples-to-apples validation loss.
-    if not prior_tok and not SMOKE:
-        print("[microtask] Day 1: building shared tokenizer & frozen validation set from all sources...", flush=True)
-        seed_data = work_root / "seed_data"
-        run(
+        # Day 1 only: seed the shared tokenizer.bin + frozen validation.txt across ALL sources,
+        # then immediately delete seed files to keep RAM & disk spotless.
+        if not prior_tok and not SMOKE:
+            print("[microtask] Day 1: building shared tokenizer & frozen validation set from all sources...", flush=True)
+            seed_data = work_root / "seed_data"
+            seed_tokens = work_root / "seed_tokens"
+            run(
+                sys.executable, repo / "training/fetch_internet_corpus.py",
+                "--output", seed_data,
+                "--sources", learning_loop.TOKENIZER_SEED_SOURCES,
+                "--wiki-articles", "80",
+                "--max-chunks-per-source", "500",
+                "--include-tinystories", "1000",
+            )
+            prep_bin = work_root / "prepare_training"
+            run("g++", "-O3", "-std=c++17", "-I", repo / "include",
+                repo / "training/prepare_training.cpp", repo / "src/bpe_tokenizer.cpp",
+                "-o", prep_bin)
+            run(prep_bin, seed_data / "train.txt", seed_tokens, str(MERGES), seed_data / "validation.txt", "1000")
+            shutil.copyfile(seed_tokens / "tokenizer.bin", output / "tokenizer.bin")
+            shutil.copyfile(seed_data / "validation.txt", output / "validation.txt")
+            prior_tok = output / "tokenizer.bin"
+            prior_val = output / "validation.txt"
+            safe_remove(seed_data, "seed raw data")
+            safe_remove(seed_tokens, "seed token cache")
+
+        # 1. Fetch fresh internet training corpus for this nightly event stage.
+        fetch_cmd = [
             sys.executable, repo / "training/fetch_internet_corpus.py",
-            "--output", seed_data,
-            "--sources", learning_loop.TOKENIZER_SEED_SOURCES,
-            "--wiki-articles", "80",
-            "--max-chunks-per-source", "500",
-            "--include-tinystories", "1000",
-        )
+            "--output", data,
+            "--sources", run_sources,
+            "--wiki-articles", str(run_wiki),
+            "--max-chunks-per-source", str(run_chunks),
+            "--include-tinystories", str(run_tinystories),
+            "--include-qa", str(run_qa),
+        ]
+        if prior_val:
+            fetch_cmd.extend(["--reuse-validation", prior_val])
+        if prior_seen:
+            fetch_cmd.extend(["--seen-file", prior_seen])
+        run(*fetch_cmd)
+        shutil.copyfile(data / "dataset_manifest.json", output / "dataset_manifest.json")
+        shutil.copyfile(data / "validation.txt", output / "validation.txt")
+        if (data / "seen_hashes.txt").is_file():
+            shutil.copyfile(data / "seen_hashes.txt", output / "seen_hashes.txt")
+
+        # 2. Build C++ prepare_training binary (if needed), tokenize, and DELETE raw text immediately.
         prep_bin = work_root / "prepare_training"
-        run("g++", "-O3", "-std=c++17", "-I", repo / "include",
-            repo / "training/prepare_training.cpp", repo / "src/bpe_tokenizer.cpp",
-            "-o", prep_bin)
-        seed_tokens = work_root / "seed_tokens"
-        run(prep_bin, seed_data / "train.txt", seed_tokens, str(MERGES), seed_data / "validation.txt", "1000")
-        shutil.copyfile(seed_tokens / "tokenizer.bin", output / "tokenizer.bin")
-        shutil.copyfile(seed_data / "validation.txt", output / "validation.txt")
-        prior_tok = output / "tokenizer.bin"
-        prior_val = output / "validation.txt"
+        if not prep_bin.is_file():
+            run("g++", "-O3", "-std=c++17", "-I", repo / "include",
+                repo / "training/prepare_training.cpp", repo / "src/bpe_tokenizer.cpp",
+                "-o", prep_bin)
+        prep_cmd = [prep_bin]
+        if prior_tok:
+            prep_cmd.extend(["--load-tokenizer", prior_tok])
+        prep_cmd.extend([data / "train.txt", tokens, "64" if SMOKE else str(MERGES), data / "validation.txt", "1000"])
+        run(*prep_cmd)
+        safe_remove(data, "raw training text")
+        safe_remove(prep_bin, "prepare_training binary")
 
-    # 1. Fetch fresh internet training corpus for this nightly event stage.
-    fetch_cmd = [
-        sys.executable, repo / "training/fetch_internet_corpus.py",
-        "--output", data,
-        "--sources", run_sources,
-        "--wiki-articles", str(run_wiki),
-        "--max-chunks-per-source", str(run_chunks),
-        "--include-tinystories", str(run_tinystories),
-        "--include-qa", str(run_qa),
-    ]
-    if prior_val:
-        fetch_cmd.extend(["--reuse-validation", prior_val])
-    if prior_seen:
-        fetch_cmd.extend(["--seen-file", prior_seen])
-    run(*fetch_cmd)
-    shutil.copyfile(data / "dataset_manifest.json", output / "dataset_manifest.json")
-    shutil.copyfile(data / "validation.txt", output / "validation.txt")
-    if (data / "seen_hashes.txt").is_file():
-        shutil.copyfile(data / "seen_hashes.txt", output / "seen_hashes.txt")
-
-    # 2. Build C++ prepare_training binary (if not built above) and tokenize corpus.
-    prep_bin = work_root / "prepare_training"
-    if not prep_bin.is_file():
-        run("g++", "-O3", "-std=c++17", "-I", repo / "include",
-            repo / "training/prepare_training.cpp", repo / "src/bpe_tokenizer.cpp",
-            "-o", prep_bin)
-    prep_cmd = [prep_bin]
-    if prior_tok:
-        prep_cmd.extend(["--load-tokenizer", prior_tok])
-    prep_cmd.extend([data / "train.txt", tokens, "64" if SMOKE else str(MERGES), data / "validation.txt", "1000"])
-    run(*prep_cmd)
-
-    # 3. Train on GPU within strict nightly time budget (saves cleanly before timeout).
-    import torch
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    if device == "cuda":
-        print(f"GPU: {torch.cuda.get_device_name(0)}", flush=True)
-    elif not SMOKE:
-        raise RuntimeError("No GPU attached! Enable GPU accelerator (T4 x2 or P100) in Kaggle Notebook settings.")
-
-    train_cmd = [
-        sys.executable, repo / "training/train_gpu.py",
-        "--data", tokens,
-        "--output", output,
-        "--device", device,
-        "--steps", "20" if SMOKE else "10000000",
-        "--batch-size", str(run_batch),
-        "--eval-interval", "10" if SMOKE else "500",
-        "--lr", run_lr,
-        "--max-seconds", "120" if SMOKE else str(MAX_SECONDS),
-        "--save-every-seconds", "600",
-    ]
-    if SMOKE:
-        train_cmd.append("--tiny")
-    else:
-        train_cmd.extend(["--size", MODEL_SIZE])
+        # 3. Train on GPU within strict nightly time budget (saves cleanly before timeout).
+        import torch
+        device = "cuda" if torch.cuda.is_available() else "cpu"
         if device == "cuda":
-            train_cmd.extend(["--amp", "--grad-accum", "2", "--warmup-steps", "500", "--lr-decay-steps", "200000"])
-    if prior_ckpt:
-        train_cmd.extend(["--resume", prior_ckpt])
-        if do_rollback:
-            train_cmd.append("--restore-best")
-    run(*train_cmd)
+            print(f"GPU: {torch.cuda.get_device_name(0)}", flush=True)
+        elif not SMOKE:
+            raise RuntimeError("No GPU attached! Enable GPU accelerator (T4 x2 or P100) in Kaggle Notebook settings.")
 
-    # Post-tick microtasks: update learning event loop state & append stage roadmap to status report.
-    summary_path = output / "run_summary.json"
-    if summary_path.is_file():
-        summary = json.loads(summary_path.read_text(encoding="utf-8"))
-        gate = learning_loop.advance_after_tick(
-            loop_state,
-            session_seconds=float(summary.get("session_seconds", 0.0)),
-            val_loss=summary.get("latest_val_loss"),
-            step=int(summary.get("step", 0)),
-        )
-        learning_loop.save_state(loop_state, output / "curriculum_state.json")
-        status_path = output / "TRAINING_STATUS.md"
-        if status_path.is_file():
-            md = status_path.read_text(encoding="utf-8") + learning_loop.format_markdown_section(loop_state)
-            status_path.write_text(md, encoding="utf-8")
-        print(f"[event-loop] Post-tick gate: {gate['reason']} | next stage: {gate['next_stage']['name']}", flush=True)
+        train_cmd = [
+            sys.executable, repo / "training/train_gpu.py",
+            "--data", tokens,
+            "--output", output,
+            "--device", device,
+            "--steps", "20" if SMOKE else "10000000",
+            "--batch-size", str(run_batch),
+            "--eval-interval", "10" if SMOKE else "500",
+            "--lr", run_lr,
+            "--max-seconds", "120" if SMOKE else str(MAX_SECONDS),
+            "--save-every-seconds", "600",
+        ]
+        if SMOKE:
+            train_cmd.append("--tiny")
+        else:
+            train_cmd.extend(["--size", MODEL_SIZE])
+            if device == "cuda":
+                train_cmd.extend(["--amp", "--grad-accum", "2", "--warmup-steps", "500", "--lr-decay-steps", "200000"])
+        if prior_ckpt:
+            train_cmd.extend(["--resume", prior_ckpt])
+            if do_rollback:
+                train_cmd.append("--restore-best")
+        run(*train_cmd)
+        safe_remove(tokens, "tokenized training files")
 
-    # 4. Sync checkpoint dataset (if Kaggle API secret available) & push text status to GitHub.
-    if SYNC_DATASET and not SMOKE:
-        try:
-            sync_checkpoint_dataset(output)
-        except Exception as exc:
-            print(f"WARNING: checkpoint dataset sync failed: {exc}", flush=True)
-    if PUSH_RESULTS and gh_token and not SMOKE:
-        try:
-            push_results_to_github(output, gh_token, commit)
-        except Exception as exc:
-            print(f"WARNING: GitHub results push failed: {exc}", flush=True)
+        # Post-tick microtasks: update learning event loop state & append stage roadmap to status report.
+        summary_path = output / "run_summary.json"
+        if summary_path.is_file():
+            summary = json.loads(summary_path.read_text(encoding="utf-8"))
+            gate = learning_loop.advance_after_tick(
+                loop_state,
+                session_seconds=float(summary.get("session_seconds", 0.0)),
+                val_loss=summary.get("latest_val_loss"),
+                step=int(summary.get("step", 0)),
+            )
+            learning_loop.save_state(loop_state, output / "curriculum_state.json")
+            status_path = output / "TRAINING_STATUS.md"
+            if status_path.is_file():
+                md = status_path.read_text(encoding="utf-8") + learning_loop.format_markdown_section(loop_state)
+                status_path.write_text(md, encoding="utf-8")
+            print(f"[event-loop] Post-tick gate: {gate['reason']} | next stage: {gate['next_stage']['name']}", flush=True)
 
-    print("\n=== DONE! Artifacts in", output, "===", flush=True)
+        # 4. Sync checkpoint dataset (if Kaggle API secret available) & optional GitHub results push.
+        if SYNC_DATASET and not SMOKE:
+            try:
+                sync_checkpoint_dataset(output)
+            except Exception as exc:
+                print(f"WARNING: checkpoint dataset sync failed: {exc}", flush=True)
+        if PUSH_RESULTS and gh_token and not SMOKE:
+            try:
+                push_results_to_github(output, gh_token, commit)
+            except Exception as exc:
+                print(f"WARNING: GitHub results push failed: {exc}", flush=True)
+    finally:
+        # Always wipe temp workspace + stray .tmp files so zero training data lingers.
+        safe_remove(work_root, "temporary workspace")
+        for leftover in output.glob("*.tmp"):
+            safe_remove(leftover, "temp checkpoint")
+
+    total_bytes = sum(p.stat().st_size for p in output.iterdir() if p.is_file())
+    print(f"\n=== DONE! Artifacts in {output} ({total_bytes / (1024 * 1024):.2f} MB total) ===", flush=True)
     for p in sorted(output.iterdir()):
         print(f"  {p.name} ({p.stat().st_size:,} bytes)", flush=True)
 
