@@ -37,7 +37,7 @@ WIKI_ARTICLES = int(os.environ.get("CB_WIKI_ARTICLES", "120"))
 MAX_CHUNKS = int(os.environ.get("CB_MAX_CHUNKS_PER_SOURCE", "2000"))
 TINYSTORIES = int(os.environ.get("CB_INCLUDE_TINYSTORIES", "0"))
 USE_CURRICULUM = os.environ.get("CB_USE_CURRICULUM", "1") == "1"
-PUSH_RESULTS = os.environ.get("CB_PUSH_RESULTS", "1") == "1"
+PUSH_RESULTS = os.environ.get("CB_PUSH_RESULTS", "0") == "1"
 SYNC_DATASET = os.environ.get("CB_SYNC_DATASET", "1") == "1"
 SMOKE = os.environ.get("CB_SMOKE", "0") == "1"
 
