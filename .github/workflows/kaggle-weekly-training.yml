@@ -2,15 +2,18 @@ name: Nightly Kaggle GPU Auto Training
 
 on:
   schedule:
-    # Runs every night at 19:00 UTC (00:30 AM IST).
-    # 4 hours/night x 7 nights = 28 hours/week (safely under Kaggle's 30 hr/week GPU quota).
-    - cron: '0 19 * * *'
+    # Split 4 hr/night into TWO safer 2 hr sessions (28 hr/week, under Kaggle's 30 hr/week quota).
+    # Each session checkpoints & versions the dataset right away so progress is never lost:
+    #   Session 1: 18:30 UTC (00:00 AM IST) -> 2 hr
+    #   Session 2: 21:00 UTC (02:30 AM IST) -> 2 hr
+    - cron: '30 18 * * *'
+    - cron: '0 21 * * *'
   workflow_dispatch:
     inputs:
       hours:
-        description: 'Training duration in hours (e.g. 4 for 28h/week, 5 for 6-day 30h/week)'
+        description: 'Training duration in hours for this session (default 2h)'
         required: false
-        default: '4'
+        default: '2'
       fire_and_forget:
         description: 'Submit and exit immediately (requires KAGGLE_API_TOKEN inside Kaggle Secrets)'
         type: boolean
@@ -32,8 +35,8 @@ concurrency:
 jobs:
   train:
     runs-on: ubuntu-latest
-    # Fits 4 hr training + polling buffer under GitHub Actions' 360-minute limit.
-    timeout-minutes: 330
+    # Fits 2 hr training + queue/polling/sync buffer comfortably under GitHub Actions' 360-min limit.
+    timeout-minutes: 210
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -54,7 +57,7 @@ jobs:
             echo "Add KAGGLE_API_TOKEN in repository Actions secrets." >&2
             exit 1
           fi
-          HOURS="${{ github.event.inputs.hours || '4' }}"
+          HOURS="${{ github.event.inputs.hours || '2' }}"
           MAX_SECONDS=$(python -c "print(max(60, min(int(float('$HOURS') * 3600), 18000)))")
           EXTRA=""
           if [ "${{ github.event.inputs.fire_and_forget }}" = "true" ]; then EXTRA="$EXTRA --fire-and-forget"; fi
