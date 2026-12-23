@@ -16,6 +16,7 @@ namespace {
 struct Options {
     bool train = false;
     bool tiny = false;
+    bool auto_config = false;
     int steps = 100;
     int merges = 256;
     fs::path data = "brain_data";
@@ -24,7 +25,7 @@ struct Options {
 
 void usage() {
     std::cout << "Compress Bridge - experimental independent language model\n"
-              << "Usage: interactive_brain [--train] [--tiny] [--steps N] [--merges N]\n"
+              << "Usage: interactive_brain [--train] [--tiny] [--auto-config] [--steps N] [--merges N]\n"
               << "       [--data PATH] [--state PATH]\n"
               << "Run from the repository root. Train first; inference never trains automatically.\n";
 }
@@ -42,6 +43,7 @@ Options parse(int argc, char** argv) {
         std::string arg = argv[i];
         if (arg == "--train") opts.train = true;
         else if (arg == "--tiny") opts.tiny = true;
+        else if (arg == "--auto-config") opts.auto_config = true;
         else if (arg == "--steps" || arg == "--merges" || arg == "--data" || arg == "--state") {
             if (i + 1 == argc) throw std::invalid_argument("Missing value for " + arg);
             std::string value = argv[++i];
@@ -88,6 +90,26 @@ TransformerConfig make_config(const Options& opts, const BPETokenizer& tokenizer
     return c;
 }
 
+TransformerConfig read_checkpoint_config(const fs::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) throw std::runtime_error("Cannot open model: " + path.string());
+    int header[7] = {};
+    in.read(reinterpret_cast<char*>(header), sizeof(header));
+    if (!in || header[0] != -3) throw std::runtime_error("Unsupported or legacy model checkpoint: " + path.string());
+    TransformerConfig c;
+    c.vocab_size = header[1];
+    c.embedding_dim = header[2];
+    c.num_layers = header[3];
+    c.num_heads = header[4];
+    c.ff_dim = header[5];
+    c.max_seq_length = header[6];
+    if (c.vocab_size < 1 || c.embedding_dim < 1 || c.num_layers < 1 || c.num_heads < 1 ||
+        c.embedding_dim % c.num_heads != 0 || c.ff_dim < 1 || c.max_seq_length < 1) {
+        throw std::runtime_error("Invalid checkpoint config in " + path.string());
+    }
+    return c;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -106,7 +128,9 @@ int main(int argc, char** argv) {
         BPETokenizer tokenizer(32000);
         if (resume) tokenizer.load(vocab.string());
         else tokenizer.train(corpus, opts.merges);
-        auto config = make_config(opts, tokenizer);
+        auto config = (resume && opts.auto_config) ? read_checkpoint_config(weights) : make_config(opts, tokenizer);
+        if (resume && opts.auto_config && config.vocab_size != tokenizer.vocab_size())
+            throw std::runtime_error("Checkpoint vocabulary size does not match tokenizer.bin");
         MiniTransformer model(config);
         if (resume) model.load(weights.string());
         if (opts.train) {

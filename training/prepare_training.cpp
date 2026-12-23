@@ -43,12 +43,24 @@ void write_tokens(const fs::path& path, const std::vector<std::string>& docs, co
 
 int main(int argc, char** argv) {
     try {
-        if (argc < 4 || argc > 6) throw std::invalid_argument("Usage: prepare_training CORPUS.txt OUTPUT_DIR MERGES [VALIDATION.txt [TOKENIZER_DOCUMENT_LIMIT]]");
-        auto docs = read_documents(argv[1]);
+        std::vector<std::string> pos;
+        std::string load_tokenizer_path;
+        for (int i = 1; i < argc; ++i) {
+            std::string arg = argv[i];
+            if (arg == "--load-tokenizer") {
+                if (i + 1 >= argc) throw std::invalid_argument("--load-tokenizer requires a path");
+                load_tokenizer_path = argv[++i];
+            } else {
+                pos.push_back(arg);
+            }
+        }
+        if (pos.size() < 3 || pos.size() > 5)
+            throw std::invalid_argument("Usage: prepare_training [--load-tokenizer TOK.bin] CORPUS.txt OUTPUT_DIR MERGES [VALIDATION.txt [TOKENIZER_DOCUMENT_LIMIT]]");
+        auto docs = read_documents(pos[0]);
         std::mt19937 rng(42);
         std::vector<std::string> train, val;
-        if (argc >= 5) {
-            val = read_documents(argv[4]);
+        if (pos.size() >= 4) {
+            val = read_documents(pos[3]);
             const std::set<std::string> held_out(val.begin(), val.end());
             for (const auto& doc : docs) if (!held_out.count(doc)) train.push_back(doc);
             if (train.size() < 10 || val.empty()) throw std::runtime_error("Need at least 10 non-overlapping training documents and one validation document");
@@ -60,20 +72,29 @@ int main(int argc, char** argv) {
             train.assign(docs.begin(), docs.begin()+split);
             val.assign(docs.begin()+split,docs.end());
         }
-        int merges = std::stoi(argv[3]); if (merges < 0 || merges > 30000) throw std::invalid_argument("Invalid merge count");
+        int merges = std::stoi(pos[2]); if (merges < 0 || merges > 30000) throw std::invalid_argument("Invalid merge count");
         auto tokenizer_docs = train;
-        if (argc == 6) {
-            int limit = std::stoi(argv[5]);
+        if (pos.size() == 5) {
+            int limit = std::stoi(pos[4]);
             if (limit < 1) throw std::invalid_argument("Tokenizer document limit must be positive");
             if (tokenizer_docs.size() > static_cast<size_t>(limit)) tokenizer_docs.resize(static_cast<size_t>(limit));
         }
-        BPETokenizer tokenizer(32000); tokenizer.train(tokenizer_docs, merges);
-        fs::path output(argv[2]); fs::create_directories(output);
-        tokenizer.save((output/"tokenizer.bin").string());
+        BPETokenizer tokenizer(32000);
+        if (!load_tokenizer_path.empty()) {
+            tokenizer.load(load_tokenizer_path);
+        } else {
+            tokenizer.train(tokenizer_docs, merges);
+        }
+        fs::path output(pos[1]); fs::create_directories(output);
+        if (!load_tokenizer_path.empty() && fs::weakly_canonical(load_tokenizer_path) != fs::weakly_canonical(output/"tokenizer.bin")) {
+            fs::copy_file(load_tokenizer_path, output/"tokenizer.bin", fs::copy_options::overwrite_existing);
+        } else if (load_tokenizer_path.empty()) {
+            tokenizer.save((output/"tokenizer.bin").string());
+        }
         write_tokens(output/"train_tokens.bin",train,tokenizer);
         write_tokens(output/"validation_tokens.bin",val,tokenizer);
         std::ofstream meta(output/"metadata.json");
-        meta << "{\"vocab_size\":" << tokenizer.vocab_size() << ",\"train_documents\":" << train.size() << ",\"validation_documents\":" << val.size() << ",\"tokenizer_documents\":" << tokenizer_docs.size() << ",\"split\":\"" << (argc >= 5 ? "provided" : "random") << "\",\"seed\":42,\"token_format\":\"uint32 little-endian\"}\n";
+        meta << "{\"vocab_size\":" << tokenizer.vocab_size() << ",\"train_documents\":" << train.size() << ",\"validation_documents\":" << val.size() << ",\"tokenizer_documents\":" << (load_tokenizer_path.empty() ? tokenizer_docs.size() : 0) << ",\"reused_tokenizer\":" << (load_tokenizer_path.empty() ? "false" : "true") << ",\"split\":\"" << (pos.size() >= 4 ? "provided" : "random") << "\",\"seed\":42,\"token_format\":\"uint32 little-endian\"}\n";
         if (!meta) throw std::runtime_error("Cannot write metadata");
         return 0;
     } catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }

@@ -1,0 +1,457 @@
+"""Fetch clean, diverse training text directly from the internet (Wikipedia + programming docs).
+
+Pure Python stdlib (no required pip installs). Supports:
+- Simple English Wikipedia API (clean beginner prose for early stages)
+- Wikipedia official MediaWiki API (curated CS/science topics + fresh random articles)
+- Official/open programming language docs via single-request GitHub tarballs:
+  Python (PEPs / optional cpython docs), Rust Book, Go Tour, JavaScript (javascript.info),
+  TypeScript Book, Git Documentation.
+- Optional HuggingFace TinyStories mix (--include-tinystories N).
+- Optional HuggingFace Q&A / instruction tuning mix (--include-qa N).
+- Cross-night seen-chunk tracking (--seen-file PATH) to prioritize fresh data with light replay.
+- Frozen validation set reuse (--reuse-validation PATH) so loss is comparable across nights.
+"""
+import argparse
+import hashlib
+import io
+import json
+import os
+import random
+import re
+import shutil
+import tarfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+
+USER_AGENT = "CompressBridgeAutoTrainer/1.0 (https://github.com/jaypal1046/compress_bridge)"
+
+WIKI_SEED_TOPICS = [
+    "Python (programming language)", "C++", "C (programming language)", "Rust (programming language)",
+    "Go (programming language)", "JavaScript", "TypeScript", "Java (programming language)",
+    "Computer science", "Algorithm", "Data structure", "Compiler", "Operating system",
+    "Linux", "Git", "SQL", "Database", "Distributed computing", "Computer network",
+    "HTTP", "TCP/IP", "Cryptography", "Machine learning", "Deep learning", "Transformer (deep learning architecture)",
+    "Natural language processing", "Byte pair encoding", "Data compression", "Entropy (information theory)",
+    "Mathematics", "Linear algebra", "Probability", "Calculus", "Physics", "Quantum computing",
+    "Software engineering", "Object-oriented programming", "Functional programming", "Concurrency (computer science)",
+    "Memory management", "Virtual machine", "WebAssembly", "REST", "JSON", "Unicode",
+]
+
+# Open documentation sources fetched as a single tarball (low request count, fast on Kaggle).
+DOC_SOURCES = {
+    "rust": {
+        "repo": "rust-lang/book",
+        "branch": "main",
+        "prefixes": ("src/",),
+        "exts": (".md",),
+        "license": "MIT/Apache-2.0",
+    },
+    "go": {
+        "repo": "golang/tour",
+        "branch": "master",
+        "prefixes": ("_content/tour/",),
+        "exts": (".article", ".go", ".md"),
+        "license": "BSD-3-Clause",
+    },
+    "python": {
+        "repo": "python/peps",
+        "branch": "main",
+        "prefixes": ("peps/",),
+        "exts": (".rst", ".txt"),
+        "license": "CC0-1.0 / PSF",
+    },
+    "js": {
+        "repo": "javascript-tutorial/en.javascript.info",
+        "branch": "master",
+        "prefixes": ("1-js/", "2-ui/"),
+        "exts": (".md",),
+        "license": "CC-BY-NC-SA-4.0 (research use only)",
+    },
+    "typescript": {
+        "repo": "basarat/typescript-book",
+        "branch": "master",
+        "prefixes": ("docs/",),
+        "exts": (".md",),
+        "license": "MIT",
+    },
+    "git": {
+        "repo": "git/git",
+        "branch": "master",
+        "prefixes": ("Documentation/",),
+        "exts": (".txt", ".adoc"),
+        "license": "GPL-2.0",
+    },
+}
+
+
+def http_get(url, headers=None, timeout=60):
+    req_headers = {"User-Agent": USER_AGENT}
+    if headers:
+        req_headers.update(headers)
+    req = urllib.request.Request(url, headers=req_headers)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read()
+
+
+def clean_text(text, is_rst=False):
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    if is_rst:
+        # Remove noisy RST reference boilerplate headers without touching prose/code.
+        text = re.sub(r"\.\. _[^:]+:\s*\n", "", text)
+    # Strip HTML comments and excessive markdown horizontal rules.
+    text = re.sub(r"<!--.*?-->", " ", text, flags=re.S)
+    text = re.sub(r"[ \t]+", " ", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
+
+def chunk_to_lines(text, max_chars=2400, min_chars=80):
+    """Split long docs into clean single-line chunks suitable for prepare_training."""
+    text = clean_text(text)
+    if len(text) < min_chars:
+        return []
+    paragraphs = [re.sub(r"\s+", " ", p).strip() for p in text.split("\n\n")]
+    chunks = []
+    buf = []
+    buf_len = 0
+    for para in paragraphs:
+        if not para:
+            continue
+        if len(para) > max_chars:
+            # Break oversized paragraph on sentence/space boundaries.
+            words = para.split(" ")
+            part = []
+            part_len = 0
+            for w in words:
+                if part and part_len + len(w) + 1 > max_chars:
+                    chunks.append(" ".join(part))
+                    part = [w]
+                    part_len = len(w)
+                else:
+                    part.append(w)
+                    part_len += len(w) + 1
+            if part:
+                line = " ".join(part)
+                if len(line) >= min_chars:
+                    chunks.append(line)
+            continue
+        if buf and buf_len + len(para) + 1 > max_chars:
+            chunks.append(" ".join(buf))
+            buf = [para]
+            buf_len = len(para)
+        else:
+            buf.append(para)
+            buf_len += len(para) + 1
+    if buf:
+        line = " ".join(buf)
+        if len(line) >= min_chars:
+            chunks.append(line)
+    return [c for c in chunks if len(c) >= min_chars]
+
+
+def fetch_wikipedia_batch(params, host="en.wikipedia.org"):
+    base = f"https://{host}/w/api.php?"
+    # MediaWiki allows exlimit=20 when exintro=1 (whereas full-body extracts cap at 1/request).
+    query = urllib.parse.urlencode({"action": "query", "format": "json", "explaintext": "1", "exintro": "1", "exlimit": "max", "prop": "extracts", **params})
+    raw = http_get(base + query, timeout=45)
+    data = json.loads(raw.decode("utf-8"))
+    pages = data.get("query", {}).get("pages", {})
+    docs = []
+    for page in pages.values():
+        extract = page.get("extract", "")
+        title = page.get("title", "")
+        if extract and len(extract.strip()) >= 120:
+            docs.append(f"{title}: {extract}")
+    return docs
+
+
+def fetch_wikipedia(random_count, seed, include_seeds=True, host="en.wikipedia.org"):
+    rng = random.Random(seed)
+    docs = []
+    if include_seeds:
+        topics = list(WIKI_SEED_TOPICS)
+        rng.shuffle(topics)
+        for i in range(0, len(topics), 20):
+            batch_titles = "|".join(topics[i:i + 20])
+            try:
+                docs.extend(fetch_wikipedia_batch({"titles": batch_titles, "redirects": "1"}, host=host))
+            except Exception as exc:
+                print(f"[{host}] seed batch warning: {exc}", flush=True)
+            time.sleep(0.2)
+    fetched = 0
+    attempts = 0
+    max_attempts = max(4, (random_count // 10) + 6)
+    while fetched < random_count and attempts < max_attempts:
+        attempts += 1
+        want = min(20, random_count - fetched)
+        try:
+            batch_docs = fetch_wikipedia_batch({"generator": "random", "grnnamespace": "0", "grnlimit": str(want)}, host=host)
+            docs.extend(batch_docs)
+            fetched += len(batch_docs)
+        except Exception as exc:
+            print(f"[{host}] random batch warning: {exc}", flush=True)
+            time.sleep(1.0)
+        time.sleep(0.2)
+    lines = []
+    for d in docs:
+        lines.extend(chunk_to_lines(d))
+    return lines, {"source": f"{host} API", "license": "CC-BY-SA-4.0", "articles": len(docs), "chunks": len(lines)}
+
+
+def fetch_github_docs(name, max_chunks, seed, github_token=None):
+    spec = DOC_SOURCES[name]
+    url = f"https://codeload.github.com/{spec['repo']}/tar.gz/refs/heads/{spec['branch']}"
+    headers = {"Authorization": f"Bearer {github_token}"} if github_token else None
+    print(f"[{name}] downloading {spec['repo']} ({spec['branch']})...", flush=True)
+    data = http_get(url, headers=headers, timeout=120)
+    lines = []
+    files_read = 0
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tf:
+        members = []
+        for m in tf.getmembers():
+            if not m.isfile() or m.size < 120 or m.size > 400_000:
+                continue
+            parts = m.name.split("/", 1)
+            if len(parts) < 2:
+                continue
+            rel = parts[1]
+            if any(rel.startswith(p) for p in spec["prefixes"]) and rel.lower().endswith(spec["exts"]):
+                members.append(m)
+        rng = random.Random(seed)
+        rng.shuffle(members)
+        for m in members:
+            fh = tf.extractfile(m)
+            if fh is None:
+                continue
+            raw = fh.read().decode("utf-8", errors="ignore")
+            is_rst = m.name.lower().endswith(".rst")
+            doc_chunks = chunk_to_lines(clean_text(raw, is_rst=is_rst))
+            if doc_chunks:
+                files_read += 1
+                lines.extend(doc_chunks)
+                if len(lines) >= max_chunks:
+                    break
+    if len(lines) > max_chunks:
+        lines = lines[:max_chunks]
+    return lines, {
+        "source": f"https://github.com/{spec['repo']}",
+        "branch": spec["branch"],
+        "license": spec["license"],
+        "files": files_read,
+        "chunks": len(lines),
+    }
+
+
+def fetch_tinystories_optional(count):
+    try:
+        from datasets import load_dataset
+    except ImportError:
+        print("[tinystories] 'datasets' package not installed; skipping.", flush=True)
+        return [], {"source": "roneneldan/TinyStories", "skipped": True, "chunks": 0}
+    ds = load_dataset("roneneldan/TinyStories", split="train", streaming=True)
+    lines = []
+    for row in ds:
+        text = " ".join(row["text"].split())
+        if len(text) >= 60:
+            lines.append(text[:2400])
+            if len(lines) >= count:
+                break
+    return lines, {"source": "roneneldan/TinyStories", "license": "CDLA-Sharing-1.0", "chunks": len(lines)}
+
+
+def fetch_qa_optional(count):
+    """Fetch clean text Q&A / instruction pairs (personal-use fine-tuning stage)."""
+    try:
+        from datasets import load_dataset
+    except ImportError:
+        print("[qa] 'datasets' package not installed; skipping.", flush=True)
+        return [], {"source": "yahma/alpaca-cleaned", "skipped": True, "chunks": 0}
+    try:
+        ds = load_dataset("yahma/alpaca-cleaned", split="train", streaming=True)
+    except Exception as exc:
+        print(f"[qa] failed to load dataset: {exc}", flush=True)
+        return [], {"source": "yahma/alpaca-cleaned", "error": str(exc), "chunks": 0}
+    lines = []
+    for row in ds:
+        instr = " ".join(str(row.get("instruction", "")).split())
+        inp = " ".join(str(row.get("input", "")).split())
+        out = " ".join(str(row.get("output", "")).split())
+        if not instr or not out:
+            continue
+        q = f"{instr} {inp}".strip() if inp else instr
+        text = f"Question: {q} Answer: {out}"
+        if 40 <= len(text) <= 2400:
+            lines.append(text)
+            if len(lines) >= count:
+                break
+    return lines, {"source": "yahma/alpaca-cleaned", "license": "CC-BY-NC-4.0 (personal use)", "chunks": len(lines)}
+
+
+def short_hash(line):
+    return hashlib.sha256(line.encode("utf-8")).hexdigest()[:16]
+
+
+def load_seen_hashes(path):
+    if path and path.is_file():
+        return set(l.strip() for l in path.read_text(encoding="utf-8").splitlines() if l.strip())
+    return set()
+
+
+def save_seen_hashes(path, hashes, max_entries=250_000):
+    items = sorted(hashes)
+    if len(items) > max_entries:
+        items = items[-max_entries:]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(items) + ("\n" if items else ""), encoding="utf-8")
+
+
+def build_corpus(args):
+    args.output.mkdir(parents=True, exist_ok=True)
+    sources = [s.strip().lower() for s in args.sources.split(",") if s.strip()]
+    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or None
+    seed = args.seed if args.seed is not None else int(datetime.now(timezone.utc).strftime("%Y%m%d"))
+    rng = random.Random(seed)
+    all_lines = []
+    source_meta = {}
+
+    if "simple_wiki" in sources:
+        try:
+            sw_lines, meta = fetch_wikipedia(args.wiki_articles, seed + 17, include_seeds=True, host="simple.wikipedia.org")
+            all_lines.extend(sw_lines)
+            source_meta["simple_wiki"] = meta
+            print(f"[simple_wiki] {len(sw_lines)} chunks", flush=True)
+        except Exception as exc:
+            print(f"[simple_wiki] failed: {exc}", flush=True)
+            source_meta["simple_wiki"] = {"error": str(exc), "chunks": 0}
+
+    if "wikipedia" in sources:
+        try:
+            wiki_lines, meta = fetch_wikipedia(args.wiki_articles, seed, include_seeds=True, host="en.wikipedia.org")
+            all_lines.extend(wiki_lines)
+            source_meta["wikipedia"] = meta
+            print(f"[wikipedia] {len(wiki_lines)} chunks", flush=True)
+        except Exception as exc:
+            print(f"[wikipedia] failed: {exc}", flush=True)
+            source_meta["wikipedia"] = {"error": str(exc), "chunks": 0}
+
+    for name in sources:
+        if name in DOC_SOURCES:
+            try:
+                doc_lines, meta = fetch_github_docs(name, args.max_chunks_per_source, seed, github_token=token)
+                all_lines.extend(doc_lines)
+                source_meta[name] = meta
+                print(f"[{name}] {len(doc_lines)} chunks", flush=True)
+            except Exception as exc:
+                print(f"[{name}] failed: {exc}", flush=True)
+                source_meta[name] = {"error": str(exc), "chunks": 0}
+
+    if args.include_tinystories > 0:
+        ts_lines, meta = fetch_tinystories_optional(args.include_tinystories)
+        all_lines.extend(ts_lines)
+        source_meta["tinystories"] = meta
+        print(f"[tinystories] {len(ts_lines)} chunks", flush=True)
+
+    if args.include_qa > 0:
+        qa_lines, meta = fetch_qa_optional(args.include_qa)
+        all_lines.extend(qa_lines)
+        source_meta["qa"] = meta
+        print(f"[qa] {len(qa_lines)} chunks", flush=True)
+
+    # Deduplicate cleanly.
+    seen = set()
+    unique_lines = []
+    for line in all_lines:
+        clean = " ".join(line.split())
+        if len(clean) >= 60 and clean not in seen:
+            seen.add(clean)
+            unique_lines.append(clean)
+
+    # Reuse frozen validation set if provided (apples-to-apples loss across nightly runs).
+    val_lines = []
+    reused_val = False
+    if args.reuse_validation and args.reuse_validation.is_file():
+        val_lines = [l.strip() for l in args.reuse_validation.read_text(encoding="utf-8").splitlines() if l.strip()]
+        val_set = set(val_lines)
+        unique_lines = [l for l in unique_lines if l not in val_set]
+        reused_val = True
+        print(f"[validation] reused {len(val_lines)} frozen lines from {args.reuse_validation}", flush=True)
+    else:
+        rng.shuffle(unique_lines)
+        if len(unique_lines) < 20:
+            raise RuntimeError(f"Insufficient internet corpus fetched ({len(unique_lines)} lines)")
+        val_count = min(args.validation_count, max(5, len(unique_lines) // 10))
+        val_lines = unique_lines[:val_count]
+        unique_lines = unique_lines[val_count:]
+
+    if len(unique_lines) < 10 or not val_lines:
+        raise RuntimeError(f"Need >=10 train and >=1 val lines, got train={len(unique_lines)}, val={len(val_lines)}")
+
+    # Prioritize unseen chunks across nights while allowing up to 25% replay so it never starves/forgets.
+    seen_hashes = load_seen_hashes(args.seen_file)
+    fresh_lines = [l for l in unique_lines if short_hash(l) not in seen_hashes]
+    replay_lines = [l for l in unique_lines if short_hash(l) in seen_hashes]
+    rng.shuffle(fresh_lines)
+    rng.shuffle(replay_lines)
+    if seen_hashes and fresh_lines:
+        replay_cap = max(10, int(len(fresh_lines) * 0.25))
+        selected = fresh_lines + replay_lines[:replay_cap]
+    else:
+        selected = unique_lines
+    rng.shuffle(selected)
+    if args.max_train_lines > 0 and len(selected) > args.max_train_lines:
+        selected = selected[:args.max_train_lines]
+    unique_lines = selected
+
+    # Persist updated seen hashes to output directory so auto_train_kaggle can sync it.
+    updated_hashes = seen_hashes | {short_hash(l) for l in unique_lines}
+    save_seen_hashes(args.output / "seen_hashes.txt", updated_hashes)
+
+    train_path = args.output / "train.txt"
+    val_path = args.output / "validation.txt"
+    train_bytes = ("\n".join(unique_lines) + "\n").encode("utf-8")
+    val_bytes = ("\n".join(val_lines) + "\n").encode("utf-8")
+    train_path.write_bytes(train_bytes)
+    val_path.write_bytes(val_bytes)
+
+    manifest = {
+        "updated_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
+        "seed": seed,
+        "sources_requested": sources,
+        "sources": source_meta,
+        "reused_validation": reused_val,
+        "fresh_chunks": len(fresh_lines),
+        "replay_chunks": len(unique_lines) - min(len(fresh_lines), len(unique_lines)) if seen_hashes and fresh_lines else 0,
+        "seen_hashes_total": len(updated_hashes),
+        "files": {
+            "train.txt": {"documents": len(unique_lines), "bytes": len(train_bytes), "sha256": hashlib.sha256(train_bytes).hexdigest()},
+            "validation.txt": {"documents": len(val_lines), "bytes": len(val_bytes), "sha256": hashlib.sha256(val_bytes).hexdigest()},
+        },
+    }
+    (args.output / "dataset_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps(manifest, indent=2), flush=True)
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--output", type=Path, required=True)
+    p.add_argument("--sources", default="simple_wiki,wikipedia,rust,go,python,js,typescript,git",
+                   help="Comma-separated list: simple_wiki,wikipedia,rust,go,python,js,typescript,git")
+    p.add_argument("--wiki-articles", type=int, default=120, help="Number of random Wikipedia articles to fetch in addition to curated CS/science topics")
+    p.add_argument("--max-chunks-per-source", type=int, default=2000)
+    p.add_argument("--max-train-lines", type=int, default=12000)
+    p.add_argument("--validation-count", type=int, default=400)
+    p.add_argument("--reuse-validation", type=Path, help="Existing frozen validation.txt to keep loss comparable across runs")
+    p.add_argument("--seen-file", type=Path, help="Prior seen_hashes.txt to prioritize unseen chunks across nights")
+    p.add_argument("--include-tinystories", type=int, default=0, help="Optional number of TinyStories records to mix in")
+    p.add_argument("--include-qa", type=int, default=0, help="Optional number of Q&A instruction pairs to mix in")
+    p.add_argument("--seed", type=int, default=None, help="Override daily UTC date seed")
+    args = p.parse_args(argv)
+    build_corpus(args)
+
+
+if __name__ == "__main__":
+    main()

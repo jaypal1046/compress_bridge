@@ -5,6 +5,8 @@ import json
 import math
 import shutil
 import struct
+import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 import numpy as np
@@ -131,6 +133,197 @@ def evaluate(model, data, context, batch_size, device):
     return sum(losses) / len(losses)
 
 
+def load_bpe_tokenizer(path):
+    """Minimal reader for BPETokenizer format -2 (for sample generation logs only)."""
+    with Path(path).open("rb") as f:
+        def read_int():
+            raw = f.read(4)
+            if len(raw) != 4:
+                raise ValueError("Truncated tokenizer")
+            return struct.unpack("<i", raw)[0]
+
+        def read_bytes():
+            n = read_int()
+            raw = f.read(n)
+            if len(raw) != n:
+                raise ValueError("Truncated tokenizer symbol")
+            return raw
+
+        if read_int() != -2:
+            raise ValueError("Unsupported tokenizer format")
+        vocab_size = read_int()
+        token_to_id = {}
+        id_to_token = {}
+        for _ in range(vocab_size):
+            tok = read_bytes()
+            tid = read_int()
+            token_to_id[tok] = tid
+            id_to_token[tid] = tok
+        merge_count = read_int()
+        merges = []
+        for _ in range(merge_count):
+            pair = read_bytes()
+            merged = read_bytes()
+            priority = read_int()
+            colon = pair.index(b":")
+            left_len = int(pair[:colon])
+            left = pair[colon + 1:colon + 1 + left_len]
+            right = pair[colon + 1 + left_len:]
+            merges.append((priority, left, right, merged))
+    merges.sort(key=lambda m: m[0])
+    rank = {(m[1], m[2]): m[0] for m in merges}
+
+    def encode(text):
+        seq = [bytes([b]) for b in text.encode("utf-8")]
+        while len(seq) > 1:
+            best_pair = None
+            best_rank = None
+            for i in range(len(seq) - 1):
+                r = rank.get((seq[i], seq[i + 1]))
+                if r is not None and (best_rank is None or r < best_rank):
+                    best_rank = r
+                    best_pair = (seq[i], seq[i + 1])
+            if best_pair is None:
+                break
+            out = []
+            i = 0
+            while i < len(seq):
+                if i + 1 < len(seq) and (seq[i], seq[i + 1]) == best_pair:
+                    out.append(best_pair[0] + best_pair[1])
+                    i += 2
+                else:
+                    out.append(seq[i])
+                    i += 1
+            seq = out
+        return [token_to_id.get(s, 1) for s in seq]
+
+    def decode(ids):
+        parts = [id_to_token.get(i, b"") for i in ids if i >= 4]
+        return b"".join(parts).decode("utf-8", errors="replace")
+
+    return encode, decode, id_to_token
+
+
+def compute_val_bytes_per_token(val_tokens, tokenizer_path):
+    """Exact UTF-8 byte-to-token ratio on validation data for tokenizer-independent bpb."""
+    try:
+        _, _, id_to_token = load_bpe_tokenizer(tokenizer_path)
+    except Exception:
+        return None
+    ids = val_tokens.tolist()
+    total_bytes = sum(len(id_to_token.get(i, b"")) for i in ids if i >= 4)
+    if total_bytes <= 0 or not ids:
+        return None
+    return total_bytes / len(ids)
+
+
+def ascii_sparkline(values):
+    if not values:
+        return "-"
+    blocks = "▁▂▃▄▅▆▇█"
+    lo, hi = min(values), max(values)
+    if hi - lo < 1e-9:
+        return blocks[len(blocks) // 2] * len(values)
+    return "".join(blocks[min(len(blocks) - 1, int((v - lo) / (hi - lo) * (len(blocks) - 1)))] for v in values)
+
+
+EVAL_PROMPTS = [
+    ("English", "Once upon a time, a small"),
+    ("English", "The most important thing to learn is"),
+    ("Knowledge", "Wikipedia is a free"),
+    ("Knowledge", "In computer science, an algorithm is"),
+    ("Code", "def binary_search(items, target):"),
+    ("Code", "fn main() {"),
+    ("Q&A", "Question: What is Python? Answer:"),
+    ("Q&A", "Question: How does HTTP work? Answer:"),
+]
+
+
+@torch.no_grad()
+def generate_samples(model, tokenizer_path, device, max_new_tokens=64, temperature=0.35):
+    try:
+        encode, decode, _ = load_bpe_tokenizer(tokenizer_path)
+    except Exception as exc:
+        return [{"category": c, "prompt": p, "output": f"(sample skipped: {exc})"} for c, p in EVAL_PROMPTS]
+    model.eval()
+    context = model.config[-1]
+    rng = torch.Generator(device=device).manual_seed(1337)
+    samples = []
+    for category, prompt in EVAL_PROMPTS:
+        ids = [2] + encode(prompt)  # <BOS>
+        for _ in range(max_new_tokens):
+            inp = torch.tensor([ids[-context:]], dtype=torch.long, device=device)
+            logits = model(inp)[0, -1] / max(temperature, 1e-5)
+            probs = F.softmax(logits, dim=-1)
+            next_id = int(torch.multinomial(probs, 1, generator=rng).item())
+            if next_id == 3:  # <EOS>
+                break
+            ids.append(next_id)
+        samples.append({"category": category, "prompt": prompt, "output": decode(ids)})
+    model.train()
+    return samples
+
+
+def write_status_report(output, summary):
+    """Write machine-readable JSON and human-readable text-only Markdown status."""
+    (output / "run_summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    recent = summary["recent_metrics"]
+    trend = ascii_sparkline([m["validation_loss"] for m in recent])
+    bpb_str = f"`{summary['latest_bpb']:.3f}`" if isinstance(summary.get("latest_bpb"), (int, float)) else "-"
+    delta_str = ""
+    if isinstance(summary.get("loss_delta_from_start"), (int, float)):
+        delta_str = f" (`{summary['loss_delta_from_start']:+.4f}` vs start)"
+    lines = [
+        "# Compress Bridge v3 — Auto Training Status",
+        "",
+        f"- **Updated (UTC):** `{summary['updated_utc']}`",
+        f"- **Device:** `{summary['device']}` ({summary.get('gpu_name', 'CPU')})",
+        f"- **Total Steps:** `{summary['step']:,}` (`+{summary['session_steps']:,}` this session)",
+        f"- **Total Training Time:** `{summary['total_train_seconds'] / 3600:.2f} hr` (`{summary['session_seconds'] / 60:.1f} min` this session)",
+        f"- **Tokens Seen (total est.):** `{summary['total_tokens_seen']:,}`",
+        f"- **Throughput (this session):** `{summary.get('tokens_per_sec', 0):,.0f} tok/s` | **AMP:** `{summary.get('amp', False)}` | **Grad Accum:** `{summary.get('grad_accum', 1)}` | **LR:** `{summary.get('current_lr', 0):.2e}`",
+        f"- **Latest Val Loss / PPL / BPB:** `{summary['latest_val_loss']:.4f}` / `{summary['latest_perplexity']:.2f}` / {bpb_str}{delta_str}",
+        f"- **Best Val Loss / PPL:** `{summary['best_val_loss']:.4f}` / `{math.exp(min(summary['best_val_loss'], 80)):.2f}`",
+        f"- **Loss Trend (last {len(recent)} evals, lower=better):** `{trend}`",
+        f"- **Parameters:** `{summary['parameters']:,}` | **Config:** `{summary['config']}`",
+        "",
+        "## Recent Validation Metrics",
+        "",
+        "| Step | Val Loss | PPL | BPB | Train Loss | Total Hr | Timestamp (UTC) |",
+        "| ---: | ---: | ---: | ---: | ---: | ---: | --- |",
+    ]
+    for m in recent:
+        tl = f"{m['train_loss']:.4f}" if isinstance(m.get("train_loss"), (int, float)) else "-"
+        bpb = f"{m['bpb']:.3f}" if isinstance(m.get("bpb"), (int, float)) else "-"
+        hr = f"{m['total_train_seconds'] / 3600:.2f}" if isinstance(m.get("total_train_seconds"), (int, float)) else "-"
+        ts = m.get("timestamp_utc", "-")
+        lines.append(f"| {m['step']:,} | {m['validation_loss']:.4f} | {m['perplexity']:.2f} | {bpb} | {tl} | {hr} | {ts} |")
+    if summary.get("samples"):
+        lines.extend(["", "## Fixed LLM Eval Suite (English / Knowledge / Code / Q&A)", ""])
+        for s in summary["samples"]:
+            cat = s.get("category", "Eval")
+            clean = s["output"].replace("\n", " ").replace("\r", " ").replace("`", "'").strip()
+            lines.append(f"- **[{cat}] `{s['prompt']}`** -> `{clean}`")
+    (output / "TRAINING_STATUS.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def compute_lr(step, base_lr, min_lr, warmup_steps, decay_steps):
+    if warmup_steps > 0 and step < warmup_steps:
+        return base_lr * float(step + 1) / float(warmup_steps)
+    if decay_steps > warmup_steps:
+        progress = min(1.0, max(0.0, float(step - warmup_steps) / float(decay_steps - warmup_steps)))
+        return min_lr + 0.5 * (base_lr - min_lr) * (1.0 + math.cos(math.pi * progress))
+    return base_lr
+
+
+MODEL_PRESETS = {
+    "tiny": (32, 1, 4, 128, 32),
+    "small": (256, 4, 8, 1024, 128),
+    "medium": (384, 6, 6, 1536, 256),
+    "large": (512, 8, 8, 2048, 256),
+}
+
+
 def training(args):
     torch.manual_seed(args.seed)
     if args.device == "cuda" and not torch.cuda.is_available():
@@ -140,15 +333,23 @@ def training(args):
         torch.set_num_threads(min(4, torch.get_num_threads()))
     meta = json.loads((args.data / "metadata.json").read_text())
     v = meta["vocab_size"]
-    config = (v, 32, 1, 4, 128, 32) if args.tiny else (v, 256, 4, 8, 1024, 128)
+    size_key = "tiny" if args.tiny else args.size
+    config = (v, *MODEL_PRESETS[size_key])
     train = read_tokens(args.data / "train_tokens.bin", v)
     val = read_tokens(args.data / "validation_tokens.bin", v)
+    tok_bytes = (args.data / "tokenizer.bin").read_bytes()
+    tok_hash = hashlib.sha256(tok_bytes).hexdigest()
     digest = hashlib.sha256()
     for name in ("train_tokens.bin", "validation_tokens.bin", "tokenizer.bin"):
         digest.update((args.data / name).read_bytes())
     data_hash = digest.hexdigest()
     model = CompressBridge(config).to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.01)
+    use_amp = bool(args.amp and device.type == "cuda")
+    if args.amp and device.type != "cuda":
+        print("Note: --amp requested on CPU; running in FP32.", flush=True)
+    scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
+    min_lr = args.min_lr if args.min_lr is not None else args.lr * 0.1
     rng = torch.Generator().manual_seed(args.seed)
     args.output.mkdir(parents=True, exist_ok=True)
     if args.data.resolve() != args.output.resolve():
@@ -157,12 +358,22 @@ def training(args):
     step = 0
     best_val = math.inf
     best_model = None
+    prior_seconds = 0.0
+    prior_tokens = 0
     if args.resume:
         ckpt = torch.load(args.resume, map_location="cpu", weights_only=True)
-        if tuple(ckpt["config"]) != config or ckpt["data_hash"] != data_hash:
-            raise ValueError("Checkpoint/config/dataset mismatch")
-        model.load_state_dict(ckpt["model"])
-        opt.load_state_dict(ckpt["optimizer"])
+        if tuple(ckpt["config"]) != config:
+            raise ValueError("Checkpoint/model config mismatch")
+        if ckpt.get("tokenizer_sha256") and ckpt["tokenizer_sha256"] != tok_hash:
+            raise ValueError("Tokenizer mismatch on resume; reuse the original tokenizer.bin from the checkpoint")
+        if args.restore_best and ckpt.get("best_model"):
+            print("Auto-rollback: restoring best_model weights instead of last step.", flush=True)
+            model.load_state_dict(ckpt["best_model"])
+        else:
+            model.load_state_dict(ckpt["model"])
+            opt.load_state_dict(ckpt["optimizer"])
+            if use_amp and ckpt.get("scaler"):
+                scaler.load_state_dict(ckpt["scaler"])
         for group in opt.param_groups:
             group["lr"] = args.lr
         rng.set_state(ckpt["rng"])
@@ -170,15 +381,48 @@ def training(args):
         best_val = ckpt["best_val"]
         log = ckpt["metrics"]
         best_model = ckpt["best_model"]
+        prior_seconds = float(ckpt.get("total_train_seconds", 0.0))
+        prior_tokens = int(ckpt.get("total_tokens_seen", 0))
         best = CompressBridge(config)
         best.load_state_dict(best_model)
         best.export_cpp(args.output / "weights.bin")
-    print(f"Device: {device}; parameters: {sum(p.numel() for p in model.parameters()):,}; train tokens: {len(train):,}; validation tokens: {len(val):,}", flush=True)
+    param_count = sum(p.numel() for p in model.parameters())
+    gpu_name = torch.cuda.get_device_name(0) if device.type == "cuda" else "CPU"
+    eff_batch = args.batch_size * args.grad_accum
+    print(f"Device: {device} ({gpu_name}); amp={use_amp}; batch={args.batch_size}x{args.grad_accum} (eff {eff_batch}); parameters: {param_count:,}; train tokens: {len(train):,}; validation tokens: {len(val):,}", flush=True)
+    if args.resume:
+        print(f"Resumed from step {step:,} (prior {prior_seconds / 3600:.2f} hr, best val {best_val:.4f})", flush=True)
 
-    def save():
-        nonlocal best_val, best_model
+    session_start = time.monotonic()
+    last_save_time = session_start
+    session_steps = 0
+    session_tokens = 0
+    last_train_loss = None
+    val_bpt = compute_val_bytes_per_token(val, args.output / "tokenizer.bin")
+    current_lr = compute_lr(step, args.lr, min_lr, args.warmup_steps, args.lr_decay_steps)
+
+    def save(final=False):
+        nonlocal best_val, best_model, last_save_time
+        elapsed = time.monotonic() - session_start
+        tok_per_sec = session_tokens / elapsed if elapsed > 0 else 0.0
+        total_seconds = prior_seconds + elapsed
+        total_tokens = prior_tokens + session_tokens
         loss = evaluate(model, val, config[-1], args.batch_size, device)
-        metric = {"step": step, "validation_loss": loss, "perplexity": math.exp(min(loss, 80))}
+        bpb = (loss / math.log(2.0)) / val_bpt if val_bpt else None
+        now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        metric = {
+            "step": step,
+            "validation_loss": loss,
+            "perplexity": math.exp(min(loss, 80)),
+            "bpb": round(bpb, 4) if bpb is not None else None,
+            "train_loss": last_train_loss,
+            "lr": round(current_lr, 8),
+            "tokens_per_sec": round(tok_per_sec, 1),
+            "session_seconds": round(elapsed, 2),
+            "total_train_seconds": round(total_seconds, 2),
+            "total_tokens_seen": total_tokens,
+            "timestamp_utc": now_utc,
+        }
         log.append(metric)
         print(json.dumps(metric), flush=True)
         if loss < best_val:
@@ -186,29 +430,92 @@ def training(args):
             best_model = {name: value.detach().cpu().clone() for name, value in model.state_dict().items()}
             model.export_cpp(args.output / "weights.bin")
         model.export_cpp(args.output / "last_weights.bin")
-        state = {"config": config, "data_hash": data_hash, "model": model.state_dict(), "optimizer": opt.state_dict(),
-                 "step": step, "rng": rng.get_state(), "best_val": best_val, "best_model": best_model, "metrics": log}
+        state = {
+            "config": config,
+            "data_hash": data_hash,
+            "tokenizer_sha256": tok_hash,
+            "model": model.state_dict(),
+            "optimizer": opt.state_dict(),
+            "step": step,
+            "rng": rng.get_state(),
+            "best_val": best_val,
+            "best_model": best_model,
+            "metrics": log,
+            "total_train_seconds": total_seconds,
+            "total_tokens_seen": total_tokens,
+        }
+        if use_amp:
+            state["scaler"] = scaler.state_dict()
         tmp = args.output / "last.tmp"
         torch.save(state, tmp)
         tmp.replace(args.output / "last.pt")
-        (args.output / "metrics.json").write_text(json.dumps(log, indent=2))
+        (args.output / "metrics.json").write_text(json.dumps(log, indent=2) + "\n", encoding="utf-8")
+        samples = generate_samples(model, args.output / "tokenizer.bin", device) if (final or args.sample_on_eval) else []
+        summary = {
+            "updated_utc": now_utc,
+            "device": str(device),
+            "gpu_name": gpu_name,
+            "amp": use_amp,
+            "grad_accum": args.grad_accum,
+            "current_lr": current_lr,
+            "tokens_per_sec": round(tok_per_sec, 1),
+            "config": list(config),
+            "parameters": param_count,
+            "step": step,
+            "session_steps": session_steps,
+            "session_seconds": round(elapsed, 2),
+            "total_train_seconds": round(total_seconds, 2),
+            "total_tokens_seen": total_tokens,
+            "latest_val_loss": loss,
+            "latest_perplexity": metric["perplexity"],
+            "latest_bpb": round(bpb, 4) if bpb is not None else None,
+            "loss_delta_from_start": round(loss - log[0]["validation_loss"], 4) if log else 0.0,
+            "best_val_loss": best_val,
+            "tokenizer_sha256": tok_hash,
+            "recent_metrics": log[-20:],
+            "samples": samples,
+        }
+        write_status_report(args.output, summary)
+        last_save_time = time.monotonic()
 
     if step == 0:
         save()
     end = step + args.steps
     while step < end:
-        x, y = batch(train, config[-1], args.batch_size, rng, device)
+        if args.max_seconds > 0 and (time.monotonic() - session_start) >= args.max_seconds:
+            print(f"Reached time budget ({args.max_seconds}s); saving checkpoint and exiting cleanly.", flush=True)
+            save(final=True)
+            break
+        current_lr = compute_lr(step, args.lr, min_lr, args.warmup_steps, args.lr_decay_steps)
+        for group in opt.param_groups:
+            group["lr"] = current_lr
         opt.zero_grad(set_to_none=True)
-        loss = F.cross_entropy(model(x).reshape(-1, v), y.reshape(-1))
-        if not torch.isfinite(loss):
-            raise RuntimeError("Non-finite training loss")
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
-        opt.step()
+        accum_loss = 0.0
+        for _ in range(args.grad_accum):
+            x, y = batch(train, config[-1], args.batch_size, rng, device)
+            with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
+                loss = F.cross_entropy(model(x).reshape(-1, v), y.reshape(-1))
+            if not torch.isfinite(loss):
+                raise RuntimeError("Non-finite training loss")
+            scaler.scale(loss / args.grad_accum).backward()
+            accum_loss += float(loss.item())
+            session_tokens += x.numel()
+        scaler.unscale_(opt)
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=not use_amp)
+        scaler.step(opt)
+        scaler.update()
         step += 1
-        if step % args.eval_interval == 0 or step == end:
-            print(f"Step {step}: train loss {loss.item():.4f}", flush=True)
-            save()
+        session_steps += 1
+        last_train_loss = accum_loss / args.grad_accum
+        now = time.monotonic()
+        is_end = step == end
+        due_time_save = args.save_every_seconds > 0 and (now - last_save_time) >= args.save_every_seconds
+        if is_end or step % args.eval_interval == 0 or due_time_save:
+            print(f"Step {step}: train loss {last_train_loss:.4f} | lr {current_lr:.2e}", flush=True)
+            save(final=is_end)
+    else:
+        if not (args.output / "TRAINING_STATUS.md").is_file():
+            save(final=True)
     print(f"Best held-out loss: {best_val:.4f}", flush=True)
 
 
@@ -217,16 +524,28 @@ def main(argv=None):
     p.add_argument("--data", type=Path, required=True)
     p.add_argument("--output", type=Path, required=True)
     p.add_argument("--device", choices=["cpu", "cuda"], default="cuda")
-    p.add_argument("--tiny", action="store_true")
+    p.add_argument("--tiny", action="store_true", help="Alias for --size tiny")
+    p.add_argument("--size", choices=tuple(MODEL_PRESETS), default="small", help="Model scaling preset (default: small ~3.8M)")
     p.add_argument("--steps", type=int, default=500)
     p.add_argument("--batch-size", type=int, default=32)
     p.add_argument("--eval-interval", type=int, default=100)
     p.add_argument("--lr", type=float, default=3e-4)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--resume", type=Path)
+    p.add_argument("--restore-best", action="store_true", help="On --resume, roll back to best_model weights (fresh optimizer state)")
+    p.add_argument("--max-seconds", type=int, default=0, help="Gracefully stop and save after this many seconds (0 = unlimited)")
+    p.add_argument("--save-every-seconds", type=int, default=600, help="Crash-safe checkpoint interval in seconds (0 = disabled)")
+    p.add_argument("--sample-on-eval", action="store_true", help="Generate text samples at every eval, not only final save")
+    p.add_argument("--amp", action="store_true", help="Enable FP16 mixed precision on CUDA (exports FP32 weights)")
+    p.add_argument("--grad-accum", type=int, default=1, help="Gradient accumulation micro-steps")
+    p.add_argument("--warmup-steps", type=int, default=0, help="Linear LR warmup steps")
+    p.add_argument("--lr-decay-steps", type=int, default=0, help="Cosine decay horizon in steps (0 = constant LR)")
+    p.add_argument("--min-lr", type=float, default=None, help="Minimum LR for cosine decay (default: 0.1 * lr)")
     args = p.parse_args(argv)
-    if min(args.steps, args.batch_size, args.eval_interval) < 1 or not math.isfinite(args.lr) or args.lr <= 0:
-        p.error("Training steps, batch size, eval interval and learning rate must be positive")
+    if min(args.steps, args.batch_size, args.eval_interval, args.grad_accum) < 1 or not math.isfinite(args.lr) or args.lr <= 0:
+        p.error("Training steps, batch size, eval interval, grad-accum and learning rate must be positive")
+    if args.max_seconds < 0 or args.save_every_seconds < 0 or args.warmup_steps < 0 or args.lr_decay_steps < 0:
+        p.error("Time limits and LR schedule steps cannot be negative")
     training(args)
 
 
