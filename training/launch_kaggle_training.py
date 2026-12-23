@@ -130,14 +130,32 @@ def main():
             print("Kernel submitted; returning immediately.", flush=True)
             return
 
-        deadline = time.monotonic() + kaggle_timeout + 600
+        deadline = time.monotonic() + kaggle_timeout + 1800
+        queued_since = None
+        consecutive_errors = 0
         while time.monotonic() < deadline:
-            status = cli("kernels", "status", KERNEL).strip().lower()
+            try:
+                status = cli("kernels", "status", KERNEL).strip().lower()
+                consecutive_errors = 0
+            except RuntimeError as error:
+                consecutive_errors += 1
+                print(f"Transient status poll error ({consecutive_errors}/5): {error}", flush=True)
+                if consecutive_errors >= 5:
+                    raise
+                time.sleep(60)
+                continue
             print(status, flush=True)
             if "complete" in status:
                 break
             if "error" in status or "fail" in status or "cancel" in status:
                 raise RuntimeError(f"Kaggle run failed: {status}")
+            if "queued" in status:
+                if queued_since is None:
+                    queued_since = time.monotonic()
+                elif time.monotonic() - queued_since > 3600:
+                    raise TimeoutError("Kaggle GPU remained queued for >60 min; aborting before Actions timeout")
+            else:
+                queued_since = None
             time.sleep(120)
         else:
             raise TimeoutError("Kaggle training did not finish before the launcher deadline")

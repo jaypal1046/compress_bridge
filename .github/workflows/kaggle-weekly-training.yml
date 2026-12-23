@@ -35,8 +35,8 @@ concurrency:
 jobs:
   train:
     runs-on: ubuntu-latest
-    # Fits 2 hr training + queue/polling/sync buffer comfortably under GitHub Actions' 360-min limit.
-    timeout-minutes: 210
+    # Fits 2 hr training + up to 60 min queue + build/eval/dataset sync under GitHub's 360-min limit.
+    timeout-minutes: 240
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
