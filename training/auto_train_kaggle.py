@@ -165,8 +165,10 @@ def sync_checkpoint_dataset(output: Path):
             "description": "Private resumable Compress Bridge v3 training checkpoints (tokenizer, frozen validation set, weights, optimizer state).",
         }
         (stage / "dataset-metadata.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
-        check = subprocess.run(["kaggle", "datasets", "files", CHECKPOINT_DATASET], env=env, capture_output=True, text=True)
-        if check.returncode == 0:
+        tail = CHECKPOINT_DATASET.split("/")[-1]
+        check = subprocess.run(["kaggle", "datasets", "list", "--mine", "--search", tail, "--csv", "--page-size", "200"], env=env, capture_output=True, text=True)
+        exists = check.returncode == 0 and any(CHECKPOINT_DATASET.lower() == line.split(",")[0].strip().lower() for line in check.stdout.splitlines()[1:])
+        if exists:
             run("kaggle", "datasets", "version", "-p", stage, "-m", "Nightly auto-train checkpoint", env=env)
         else:
             run("kaggle", "datasets", "create", "-p", stage, env=env)

@@ -31,14 +31,19 @@ def cli(*args):
 
 
 def dataset_exists(slug):
-    try:
-        cli("datasets", "files", slug)
-        return True
-    except RuntimeError as error:
-        msg = str(error).lower()
-        if "404" in msg or "not found" in msg:
-            return False
-        raise
+    # Kaggle's ListDatasetFiles API returns 403 Forbidden (not 404) for non-existent private datasets.
+    # Querying our own dataset list avoids that false 403 while still failing loudly on invalid tokens.
+    import csv
+    import io
+    tail = slug.split("/")[-1]
+    out = cli("datasets", "list", "--mine", "--search", tail, "--csv", "--page-size", "200")
+    lines = [line for line in out.splitlines() if line.strip()]
+    if not lines or lines[0].lower().startswith("no datasets"):
+        return False
+    reader = csv.DictReader(io.StringIO("\n".join(lines)))
+    if reader.fieldnames and "ref" in reader.fieldnames:
+        return any((row.get("ref") or "").strip().lower() == slug.lower() for row in reader)
+    return any(slug.lower() == line.split(",")[0].strip().lower() for line in lines[1:])
 
 
 def build_bootstrap(max_seconds, batch_size, merges, sources, wiki_articles, smoke):
