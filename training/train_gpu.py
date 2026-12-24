@@ -366,8 +366,19 @@ def training(args):
             raise ValueError("Checkpoint/model config mismatch")
         if ckpt.get("tokenizer_sha256") and ckpt["tokenizer_sha256"] != tok_hash:
             raise ValueError("Tokenizer mismatch on resume; reuse the original tokenizer.bin from the checkpoint")
-        if args.restore_best and ckpt.get("best_model"):
-            print("Auto-rollback: restoring best_model weights instead of last step.", flush=True)
+        last_metric_val = ckpt["metrics"][-1]["validation_loss"] if ckpt.get("metrics") else None
+        saved_best = ckpt.get("best_val")
+        auto_recover = (
+            args.restore_best
+            or (
+                last_metric_val is not None
+                and saved_best is not None
+                and math.isfinite(saved_best)
+                and last_metric_val > saved_best * 1.15
+            )
+        )
+        if auto_recover and ckpt.get("best_model"):
+            print(f"Auto-rollback: restoring best_model weights (best val {saved_best:.4f} vs last {last_metric_val:.4f}).", flush=True)
             model.load_state_dict(ckpt["best_model"])
         else:
             model.load_state_dict(ckpt["model"])
@@ -398,11 +409,13 @@ def training(args):
     session_steps = 0
     session_tokens = 0
     last_train_loss = None
+    no_improve_evals = 0
+    should_stop_early = False
     val_bpt = compute_val_bytes_per_token(val, args.output / "tokenizer.bin")
     current_lr = compute_lr(step, args.lr, min_lr, args.warmup_steps, args.lr_decay_steps)
 
     def save(final=False):
-        nonlocal best_val, best_model, last_save_time
+        nonlocal best_val, best_model, last_save_time, no_improve_evals, should_stop_early
         elapsed = time.monotonic() - session_start
         tok_per_sec = session_tokens / elapsed if elapsed > 0 else 0.0
         total_seconds = prior_seconds + elapsed
@@ -427,8 +440,14 @@ def training(args):
         print(json.dumps(metric), flush=True)
         if loss < best_val:
             best_val = loss
+            no_improve_evals = 0
             best_model = {name: value.detach().cpu().clone() for name, value in model.state_dict().items()}
             model.export_cpp(args.output / "weights.bin")
+        elif session_steps > 0:
+            no_improve_evals += 1
+            if args.patience > 0 and no_improve_evals >= args.patience:
+                print(f"Early stopping: val loss did not improve for {no_improve_evals} consecutive evals (best {best_val:.4f}).", flush=True)
+                should_stop_early = True
         model.export_cpp(args.output / "last_weights.bin")
         state = {
             "config": config,
@@ -450,7 +469,7 @@ def training(args):
         torch.save(state, tmp)
         tmp.replace(args.output / "last.pt")
         (args.output / "metrics.json").write_text(json.dumps(log, indent=2) + "\n", encoding="utf-8")
-        samples = generate_samples(model, args.output / "tokenizer.bin", device) if (final or args.sample_on_eval) else []
+        samples = generate_samples(model, args.output / "tokenizer.bin", device) if (final or should_stop_early or args.sample_on_eval) else []
         summary = {
             "updated_utc": now_utc,
             "device": str(device),
@@ -481,9 +500,16 @@ def training(args):
     if step == 0:
         save()
     end = step + args.steps
+    max_session_tokens = int(args.max_epochs * len(train)) if args.max_epochs > 0 else 0
     while step < end:
+        if should_stop_early:
+            break
         if args.max_seconds > 0 and (time.monotonic() - session_start) >= args.max_seconds:
             print(f"Reached time budget ({args.max_seconds}s); saving checkpoint and exiting cleanly.", flush=True)
+            save(final=True)
+            break
+        if max_session_tokens > 0 and session_tokens >= max_session_tokens:
+            print(f"Reached epoch cap ({args.max_epochs} epochs / {session_tokens:,} tokens); saving checkpoint to prevent overfitting.", flush=True)
             save(final=True)
             break
         current_lr = compute_lr(step, args.lr, min_lr, args.warmup_steps, args.lr_decay_steps)
@@ -534,6 +560,8 @@ def main(argv=None):
     p.add_argument("--resume", type=Path)
     p.add_argument("--restore-best", action="store_true", help="On --resume, roll back to best_model weights (fresh optimizer state)")
     p.add_argument("--max-seconds", type=int, default=0, help="Gracefully stop and save after this many seconds (0 = unlimited)")
+    p.add_argument("--max-epochs", type=float, default=0.0, help="Stop session after this many passes over train tokens (0 = unlimited)")
+    p.add_argument("--patience", type=int, default=0, help="Early-stop after N consecutive evals without val loss improvement (0 = disabled)")
     p.add_argument("--save-every-seconds", type=int, default=600, help="Crash-safe checkpoint interval in seconds (0 = disabled)")
     p.add_argument("--sample-on-eval", action="store_true", help="Generate text samples at every eval, not only final save")
     p.add_argument("--amp", action="store_true", help="Enable FP16 mixed precision on CUDA (exports FP32 weights)")

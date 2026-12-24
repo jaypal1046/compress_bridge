@@ -26,66 +26,66 @@ EVENT_QUEUE = [
     {
         "id": "stage1_simple_english",
         "order": 1,
-        "name": "Simple English & Sentence Flow",
-        "why": "Simple Wikipedia + clean stories teach spelling, grammar, and clear prose first.",
-        "sources": "simple_wiki",
-        "wiki_articles": 140,
+        "name": "Simple English & Sentence Flow (with replay)",
+        "why": "Strong English foundation (Simple Wiki + TinyStories) plus light all-source replay to prevent overfitting.",
+        "sources": "simple_wiki,wikipedia,rust,go,python,js,typescript,git",
+        "wiki_articles": 300,
         "max_chunks_per_source": 1500,
-        "include_tinystories": 2500,
+        "include_tinystories": 8000,
         "include_qa": 0,
         "lr": "3e-4",
         "batch_size": 32,
-        "min_hours": 4.0,
-        "max_hours": 12.0,
-        "target_val_loss": 2.6,
+        "min_hours": 2.0,
+        "max_hours": 10.0,
+        "target_val_loss": 3.2,
     },
     {
         "id": "stage2_knowledge",
         "order": 2,
         "name": "General & CS Knowledge (Wikipedia)",
-        "why": "Full English Wikipedia + light Simple Wiki/Python builds factual vocabulary and concepts.",
-        "sources": "simple_wiki,wikipedia,python",
-        "wiki_articles": 220,
-        "max_chunks_per_source": 1200,
-        "include_tinystories": 600,
+        "why": "Broad English & Simple Wikipedia plus docs replay builds factual vocabulary and concepts.",
+        "sources": "simple_wiki,wikipedia,rust,go,python,js,typescript,git",
+        "wiki_articles": 500,
+        "max_chunks_per_source": 2000,
+        "include_tinystories": 3000,
         "include_qa": 0,
         "lr": "2.5e-4",
         "batch_size": 32,
-        "min_hours": 8.0,
-        "max_hours": 24.0,
-        "target_val_loss": 2.2,
+        "min_hours": 4.0,
+        "max_hours": 20.0,
+        "target_val_loss": 2.8,
     },
     {
         "id": "stage3_code_docs",
         "order": 3,
         "name": "Programming Languages & Official Docs",
-        "why": "Learns Python, Rust, Go, JavaScript, TypeScript, and Git syntax alongside prose.",
-        "sources": "wikipedia,rust,go,python,js,typescript,git",
-        "wiki_articles": 80,
-        "max_chunks_per_source": 2000,
-        "include_tinystories": 0,
+        "why": "Deep focus on Python, Rust, Go, JavaScript, TypeScript, and Git docs with Wikipedia replay.",
+        "sources": "simple_wiki,wikipedia,rust,go,python,js,typescript,git",
+        "wiki_articles": 200,
+        "max_chunks_per_source": 4000,
+        "include_tinystories": 1000,
         "include_qa": 0,
         "lr": "2e-4",
         "batch_size": 32,
-        "min_hours": 12.0,
-        "max_hours": 36.0,
-        "target_val_loss": 1.9,
+        "min_hours": 6.0,
+        "max_hours": 30.0,
+        "target_val_loss": 2.4,
     },
     {
         "id": "stage4_qa_tuning",
         "order": 4,
         "name": "Text Q&A & Instruction Tuning",
-        "why": "Teaches the LLM to answer questions cleanly instead of only continuing raw text.",
-        "sources": "wikipedia,python,rust,js",
-        "wiki_articles": 60,
-        "max_chunks_per_source": 600,
+        "why": "Teaches the LLM to answer questions cleanly alongside prose & code replay.",
+        "sources": "wikipedia,rust,go,python,js,typescript,git",
+        "wiki_articles": 150,
+        "max_chunks_per_source": 1500,
         "include_tinystories": 0,
-        "include_qa": 4000,
+        "include_qa": 12000,
         "lr": "1.2e-4",
         "batch_size": 32,
-        "min_hours": 8.0,
-        "max_hours": 16.0,
-        "target_val_loss": 1.75,
+        "min_hours": 4.0,
+        "max_hours": 14.0,
+        "target_val_loss": 2.2,
     },
     {
         "id": "stage5_continual",
@@ -93,10 +93,10 @@ EVENT_QUEUE = [
         "name": "Continual Mixed Refinement",
         "why": "Ongoing nightly polish across fresh Wikipedia, all docs, and Q&A replay at lower LR.",
         "sources": "simple_wiki,wikipedia,rust,go,python,js,typescript,git",
-        "wiki_articles": 150,
-        "max_chunks_per_source": 2000,
-        "include_tinystories": 200,
-        "include_qa": 1000,
+        "wiki_articles": 400,
+        "max_chunks_per_source": 4000,
+        "include_tinystories": 1500,
+        "include_qa": 4000,
         "lr": "1e-4",
         "batch_size": 32,
         "min_hours": 0.0,
@@ -157,7 +157,7 @@ def current_stage(state: dict) -> dict:
     return EVENT_QUEUE[idx]
 
 
-def advance_after_tick(state: dict, session_seconds: float, val_loss: float | None, step: int, notes: str = "") -> dict:
+def advance_after_tick(state: dict, session_seconds: float, val_loss: float | None, step: int, notes: str = "", session_best_val: float | None = None) -> dict:
     """Post-tick microtask: record session progress and advance stage if its gate passes."""
     stage = current_stage(state)
     hours = round(session_seconds / 3600.0, 4)
@@ -165,9 +165,12 @@ def advance_after_tick(state: dict, session_seconds: float, val_loss: float | No
     state["stage_hours"] = round(state["stage_hours"] + hours, 4)
     state["total_hours"] = round(state["total_hours"] + hours, 4)
 
-    # Self-healing rollback microtask: if val_loss spiked >15% above all-time best,
-    # schedule restore-from-best and halve lr_scale for the next nightly tick.
+    # Self-healing rollback microtask: compare final val_loss against true all-time best
+    # (including this session's best_val_loss so Tick #1 overfitting is still caught!).
     rollback_triggered = False
+    if session_best_val is not None:
+        if state.get("best_val_loss") is None or session_best_val < state["best_val_loss"]:
+            state["best_val_loss"] = round(session_best_val, 4)
     if val_loss is not None:
         prev_best = state.get("best_val_loss")
         if prev_best is not None and val_loss > prev_best * 1.15:

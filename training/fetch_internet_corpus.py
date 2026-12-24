@@ -52,9 +52,9 @@ DOC_SOURCES = {
         "license": "MIT/Apache-2.0",
     },
     "go": {
-        "repo": "golang/tour",
+        "repo": "golang/website",
         "branch": "master",
-        "prefixes": ("_content/tour/",),
+        "prefixes": ("_content/tour/", "_content/doc/"),
         "exts": (".article", ".go", ".md"),
         "license": "BSD-3-Clause",
     },
@@ -451,7 +451,7 @@ def main(argv=None):
                    help="Comma-separated list: simple_wiki,wikipedia,rust,go,python,js,typescript,git")
     p.add_argument("--wiki-articles", type=int, default=120, help="Number of random Wikipedia articles to fetch in addition to curated CS/science topics")
     p.add_argument("--max-chunks-per-source", type=int, default=2000)
-    p.add_argument("--max-train-lines", type=int, default=12000)
+    p.add_argument("--max-train-lines", type=int, default=60000)
     p.add_argument("--validation-count", type=int, default=400)
     p.add_argument("--reuse-validation", type=Path, help="Existing frozen validation.txt to keep loss comparable across runs")
     p.add_argument("--seen-file", type=Path, help="Prior seen_hashes.txt to prioritize unseen chunks across nights")

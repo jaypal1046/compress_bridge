@@ -328,7 +328,7 @@ def main():
         else:
             train_cmd.extend(["--size", MODEL_SIZE])
             if device == "cuda":
-                train_cmd.extend(["--amp", "--grad-accum", "2", "--warmup-steps", "500", "--lr-decay-steps", "200000"])
+                train_cmd.extend(["--amp", "--grad-accum", "2", "--warmup-steps", "500", "--lr-decay-steps", "200000", "--max-epochs", "3", "--patience", "6"])
         if prior_ckpt:
             train_cmd.extend(["--resume", prior_ckpt])
             if do_rollback:
@@ -345,6 +345,7 @@ def main():
                 session_seconds=float(summary.get("session_seconds", 0.0)),
                 val_loss=summary.get("latest_val_loss"),
                 step=int(summary.get("step", 0)),
+                session_best_val=summary.get("best_val_loss"),
             )
             learning_loop.save_state(loop_state, output / "curriculum_state.json")
             status_path = output / "TRAINING_STATUS.md"
