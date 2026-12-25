@@ -108,7 +108,7 @@ _HTML_TAGS = (
     r"main|mark|meta|nav|ol|p|pre|script|section|small|span|strong|style|sub|summary|sup|"
     r"table|tbody|td|tfoot|th|thead|tr|u|ul|var"
 )
-_HTML_TAG_RE = re.compile(rf"</?(?:{_HTML_TAGS})(?:\s+[^>]*)?/?>", flags=re.I)
+_HTML_TAG_RE = re.compile(rf"</?(?:{_HTML_TAGS})(?:\s[^>\n]{{0,256}})?/?>", flags=re.I)
 _PEP_HEADER_RE = re.compile(
     r"^(?:PEP|Title|Author|Sponsor|BDFL-Delegate|Discussions-To|Status|Type|Topic|"
     r"Created|Python-Version|Post-History|Resolution|Replaces|Superseded-By|Requires|"
