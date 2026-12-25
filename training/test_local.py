@@ -38,11 +38,11 @@ def check_learning_loop():
     sys.path.insert(0, str(ROOT / "training"))
     import learning_loop as ll
     s = ll.default_state()
-    r1 = ll.advance_after_tick(s, 4 * 3600, 2.8, 1000)
-    assert not r1["advanced"] and s["best_val_loss"] == 2.8 and not s["rollback_next"]
-    r2 = ll.advance_after_tick(s, 4 * 3600, 3.5, 2000)
+    r1 = ll.advance_after_tick(s, 4 * 3600, 3.5, 1000)
+    assert not r1["advanced"] and s["best_val_loss"] == 3.5 and not s["rollback_next"]
+    r2 = ll.advance_after_tick(s, 4 * 3600, 4.2, 2000)
     assert r2["rollback"] and s["rollback_next"] and s["lr_scale"] == 0.5 and s["current_stage_index"] == 0
-    r3 = ll.advance_after_tick(s, 4 * 3600, 2.5, 3000)
+    r3 = ll.advance_after_tick(s, 4 * 3600, 3.0, 3000)
     assert not r3["rollback"] and not s["rollback_next"] and r3["advanced"] and s["current_stage_index"] == 1
     print(f"Gate & rollback logic OK: {r2['reason']} -> {r3['next_stage']['id']}")
 
