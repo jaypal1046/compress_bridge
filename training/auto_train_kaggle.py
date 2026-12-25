@@ -62,7 +62,7 @@ def get_secret(*names):
     return None
 
 
-def run(*cmd, cwd=None, env=None, check=True):
+def run(*cmd, cwd=None, env=None, check=True, timeout=None):
     printable = " ".join(str(c) for c in cmd)
     # Never print tokens in logs.
     for secret_env in ("GITHUB_TOKEN", "KAGGLE_API_TOKEN", "KAGGLE_KEY"):
@@ -70,7 +70,7 @@ def run(*cmd, cwd=None, env=None, check=True):
         if s:
             printable = printable.replace(s, "***")
     print(f"$ {printable}", flush=True)
-    return subprocess.run(list(map(str, cmd)), cwd=cwd, env=env, check=check)
+    return subprocess.run(list(map(str, cmd)), cwd=cwd, env=env, check=check, timeout=timeout)
 
 
 def clone_repo(dest: Path, gh_token: str | None):
@@ -283,7 +283,7 @@ def main():
             fetch_cmd.extend(["--reuse-validation", prior_val])
         if prior_seen:
             fetch_cmd.extend(["--seen-file", prior_seen])
-        run(*fetch_cmd)
+        run(*fetch_cmd, timeout=600)
         shutil.copyfile(data / "dataset_manifest.json", output / "dataset_manifest.json")
         shutil.copyfile(data / "validation.txt", output / "validation.txt")
         if (data / "seen_hashes.txt").is_file():
@@ -299,7 +299,7 @@ def main():
         if prior_tok:
             prep_cmd.extend(["--load-tokenizer", prior_tok])
         prep_cmd.extend([data / "train.txt", tokens, "64" if SMOKE else str(MERGES), data / "validation.txt", "1000"])
-        run(*prep_cmd)
+        run(*prep_cmd, timeout=600)
         safe_remove(data, "raw training text")
         safe_remove(prep_bin, "prepare_training binary")
 

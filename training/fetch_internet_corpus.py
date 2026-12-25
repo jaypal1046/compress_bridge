@@ -262,13 +262,24 @@ def fetch_tinystories_optional(count):
         print("[tinystories] 'datasets' package not installed; skipping.", flush=True)
         return [], {"source": "roneneldan/TinyStories", "skipped": True, "chunks": 0}
     ds = load_dataset("roneneldan/TinyStories", split="train", streaming=True)
+    it = iter(ds)
     lines = []
-    for row in ds:
-        text = " ".join(row["text"].split())
-        if len(text) >= 60:
-            lines.append(text[:2400])
-            if len(lines) >= count:
-                break
+    try:
+        for row in it:
+            text = " ".join(row["text"].split())
+            if len(text) >= 60:
+                lines.append(text[:2400])
+                if len(lines) >= count:
+                    break
+    finally:
+        # Close streaming iterator eagerly to avoid pyarrow/fsspec shutdown deadlock.
+        if hasattr(it, "close"):
+            try:
+                it.close()
+            except Exception:
+                pass
+        del it, ds
+        gc.collect()
     return lines, {"source": "roneneldan/TinyStories", "license": "CDLA-Sharing-1.0", "chunks": len(lines)}
 
 
@@ -284,19 +295,29 @@ def fetch_qa_optional(count):
     except Exception as exc:
         print(f"[qa] failed to load dataset: {exc}", flush=True)
         return [], {"source": "yahma/alpaca-cleaned", "error": str(exc), "chunks": 0}
+    it = iter(ds)
     lines = []
-    for row in ds:
-        instr = " ".join(str(row.get("instruction", "")).split())
-        inp = " ".join(str(row.get("input", "")).split())
-        out = " ".join(str(row.get("output", "")).split())
-        if not instr or not out:
-            continue
-        q = f"{instr} {inp}".strip() if inp else instr
-        text = f"Question: {q} Answer: {out}"
-        if 40 <= len(text) <= 2400:
-            lines.append(text)
-            if len(lines) >= count:
-                break
+    try:
+        for row in it:
+            instr = " ".join(str(row.get("instruction", "")).split())
+            inp = " ".join(str(row.get("input", "")).split())
+            out = " ".join(str(row.get("output", "")).split())
+            if not instr or not out:
+                continue
+            q = f"{instr} {inp}".strip() if inp else instr
+            text = f"Question: {q} Answer: {out}"
+            if 40 <= len(text) <= 2400:
+                lines.append(text)
+                if len(lines) >= count:
+                    break
+    finally:
+        if hasattr(it, "close"):
+            try:
+                it.close()
+            except Exception:
+                pass
+        del it, ds
+        gc.collect()
     return lines, {"source": "yahma/alpaca-cleaned", "license": "CC-BY-NC-4.0 (personal use)", "chunks": len(lines)}
 
 
@@ -460,6 +481,13 @@ def main(argv=None):
     p.add_argument("--seed", type=int, default=None, help="Override daily UTC date seed")
     args = p.parse_args(argv)
     build_corpus(args)
+    if args.include_tinystories > 0 or args.include_qa > 0:
+        # Workaround for HuggingFace datasets/pyarrow streaming thread deadlock on interpreter exit
+        # (observed on Kaggle Version #4: '[Errno 9] Bad file descriptor' hung for 2.5 hr until SIGKILL).
+        import sys
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(0)
 
 
 if __name__ == "__main__":
