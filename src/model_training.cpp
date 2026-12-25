@@ -94,8 +94,83 @@ std::vector<MiniTransformer::ParameterRow> MiniTransformer::parameter_rows() {
     return rows;
 }
 
+MiniTransformer::Matrix MiniTransformer::reference_forward_v4(const std::vector<int>& tokens) {
+    const size_t n = tokens.size(), d = config_.embedding_dim, heads = config_.num_heads, dh = d / heads;
+    if (!n || n > static_cast<size_t>(config_.max_seq_length)) throw std::invalid_argument("Invalid context length");
+    if (dh % 2 != 0) throw std::invalid_argument("v4 RoPE requires even head dimension");
+    Matrix x = zeros(n, d);
+    for (size_t t = 0; t < n; ++t) {
+        if (tokens[t] < 0 || tokens[t] >= config_.vocab_size) throw std::invalid_argument("Invalid token ID");
+        x[t] = weights_.token_embeddings[tokens[t]];
+    }
+    auto rms_gamma = [&](const Matrix& inp, const std::vector<float>& gamma) {
+        Matrix y = inp;
+        for (size_t t = 0; t < inp.size(); ++t) {
+            const float r = inverse_rms(inp[t]);
+            for (size_t i = 0; i < gamma.size(); ++i) y[t][i] = inp[t][i] * r * gamma[i];
+        }
+        return y;
+    };
+    auto apply_rope = [&](Matrix& mat) {
+        for (size_t t = 0; t < n; ++t) {
+            for (size_t h = 0; h < heads; ++h) {
+                const size_t base = h * dh;
+                for (size_t i = 0; i < dh; i += 2) {
+                    const float inv_freq = std::pow(10000.0f, -static_cast<float>(i) / static_cast<float>(dh));
+                    const float angle = static_cast<float>(t) * inv_freq;
+                    const float cs = std::cos(angle), sn = std::sin(angle);
+                    const float x0 = mat[t][base + i], x1 = mat[t][base + i + 1];
+                    mat[t][base + i] = x0 * cs - x1 * sn;
+                    mat[t][base + i + 1] = x0 * sn + x1 * cs;
+                }
+            }
+        }
+    };
+    const float scale = 1.0f / std::sqrt(static_cast<float>(dh));
+    for (const auto& l : weights_.layers) {
+        // Pre-Norm attention block
+        Matrix h1 = rms_gamma(x, l.ln1_gamma);
+        Matrix q = matmul(h1, l.query_weight);
+        Matrix k = matmul(h1, l.key_weight);
+        Matrix v = matmul(h1, l.value_weight);
+        apply_rope(q);
+        apply_rope(k);
+        Matrix attended = zeros(n, d);
+        for (size_t h = 0; h < heads; ++h) {
+            const size_t begin = h * dh, end = begin + dh;
+            for (size_t t = 0; t < n; ++t) {
+                std::vector<float> scores(t + 1, 0.0f);
+                for (size_t j = 0; j <= t; ++j) {
+                    float dot = 0.0f;
+                    for (size_t kk = begin; kk < end; ++kk) dot += q[t][kk] * k[j][kk];
+                    scores[j] = dot * scale;
+                }
+                const float mx = *std::max_element(scores.begin(), scores.end());
+                float sum = 0.0f;
+                for (size_t j = 0; j <= t; ++j) { scores[j] = std::exp(scores[j] - mx); sum += scores[j]; }
+                for (size_t j = 0; j <= t; ++j) {
+                    const float w = scores[j] / sum;
+                    for (size_t kk = begin; kk < end; ++kk) attended[t][kk] += w * v[j][kk];
+                }
+            }
+        }
+        add(x, matmul(attended, l.output_weight));
+
+        // Pre-Norm SwiGLU FFN block
+        Matrix h2 = rms_gamma(x, l.ln2_gamma);
+        Matrix gate = matmul(h2, l.w_gate);
+        Matrix up = matmul(h2, l.w_up);
+        for (size_t t = 0; t < n; ++t)
+            for (size_t j = 0; j < gate[t].size(); ++j)
+                gate[t][j] = (gate[t][j] / (1.0f + std::exp(-gate[t][j]))) * up[t][j];
+        add(x, matmul(gate, l.w_down));
+    }
+    return rms_gamma(x, weights_.final_norm_gamma);
+}
+
 MiniTransformer::Matrix MiniTransformer::reference_forward(const std::vector<int>& tokens,
                                                              std::vector<ReferenceLayerCache>* caches) {
+    if (is_v4_) return reference_forward_v4(tokens);
     size_t n = tokens.size(), d = config_.embedding_dim, heads = config_.num_heads, dh = d / heads;
     if (!n || n > static_cast<size_t>(config_.max_seq_length)) throw std::invalid_argument("Invalid context length");
     Matrix x = zeros(n, d);

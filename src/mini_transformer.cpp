@@ -783,7 +783,7 @@ std::vector<std::vector<float>> MiniTransformer::test_forward(
         for (int v = 0; v < config_.vocab_size; v++) {
             float sum = 0;
             for (int j = 0; j < config_.embedding_dim; j++) {
-                sum += x[i][j] * weights_.output_projection[j][v];
+                sum += x[i][j] * (is_v4_ ? weights_.token_embeddings[v][j] : weights_.output_projection[j][v]);
             }
             logits[i][v] = sum;
         }
@@ -852,7 +852,7 @@ std::vector<float> MiniTransformer::predict_next(const std::vector<int>& context
 
     for (int i = 0; i < config_.vocab_size; i++) {
         for (int j = 0; j < config_.embedding_dim; j++) {
-            logits[i] += last_hidden[j] * weights_.output_projection[j][i];
+            logits[i] += last_hidden[j] * (is_v4_ ? weights_.token_embeddings[i][j] : weights_.output_projection[j][i]);
         }
     }
 
@@ -885,7 +885,7 @@ std::vector<float> MiniTransformer::predict_next_with_cache(
 
     for (int i = 0; i < config_.vocab_size; i++) {
         for (int j = 0; j < config_.embedding_dim; j++) {
-            logits[i] += last_hidden[j] * weights_.output_projection[j][i];
+            logits[i] += last_hidden[j] * (is_v4_ ? weights_.token_embeddings[i][j] : weights_.output_projection[j][i]);
         }
     }
 
@@ -1116,7 +1116,8 @@ void MiniTransformer::load(const std::string& path) {
 
     int version = 0;
     in.read(reinterpret_cast<char*>(&version), sizeof(version));
-    if (!in || version != -3) throw std::runtime_error("Unsupported or legacy model checkpoint; use a fresh state directory");
+    if (!in || (version != -3 && version != -4)) throw std::runtime_error("Unsupported or legacy model checkpoint; use a fresh state directory");
+    is_v4_ = (version == -4);
     // Read and verify config
     int vocab_size, embedding_dim, num_layers, num_heads, ff_dim, max_seq_length;
     in.read(reinterpret_cast<char*>(&vocab_size), sizeof(int));
@@ -1130,6 +1131,36 @@ void MiniTransformer::load(const std::string& path) {
         num_layers != config_.num_layers || num_heads != config_.num_heads || ff_dim != config_.ff_dim ||
         max_seq_length != config_.max_seq_length) {
         throw std::runtime_error("Model configuration mismatch: " + path);
+    }
+
+    if (is_v4_) {
+        if ((config_.embedding_dim / config_.num_heads) % 2 != 0)
+            throw std::runtime_error("v4 RoPE requires even head dimension");
+        for (int i = 0; i < config_.vocab_size; i++)
+            in.read(reinterpret_cast<char*>(weights_.token_embeddings[i].data()), config_.embedding_dim * sizeof(float));
+        weights_.final_norm_gamma.assign(config_.embedding_dim, 1.0f);
+        in.read(reinterpret_cast<char*>(weights_.final_norm_gamma.data()), config_.embedding_dim * sizeof(float));
+        auto read_mat = [&](std::vector<std::vector<float>>& m, int rows, int cols) {
+            m.assign(rows, std::vector<float>(cols, 0.0f));
+            for (int i = 0; i < rows; i++)
+                in.read(reinterpret_cast<char*>(m[i].data()), cols * sizeof(float));
+        };
+        for (int l = 0; l < config_.num_layers; l++) {
+            auto& layer = weights_.layers[l];
+            in.read(reinterpret_cast<char*>(layer.ln1_gamma.data()), config_.embedding_dim * sizeof(float));
+            read_mat(layer.query_weight, config_.embedding_dim, config_.embedding_dim);
+            read_mat(layer.key_weight, config_.embedding_dim, config_.embedding_dim);
+            read_mat(layer.value_weight, config_.embedding_dim, config_.embedding_dim);
+            read_mat(layer.output_weight, config_.embedding_dim, config_.embedding_dim);
+            in.read(reinterpret_cast<char*>(layer.ln2_gamma.data()), config_.embedding_dim * sizeof(float));
+            read_mat(layer.w_gate, config_.embedding_dim, config_.ff_dim);
+            read_mat(layer.w_up, config_.embedding_dim, config_.ff_dim);
+            read_mat(layer.w_down, config_.ff_dim, config_.embedding_dim);
+        }
+        if (!in) throw std::runtime_error("Truncated v4 model: " + path);
+        in.close();
+        std::cerr << "[TRANSFORMER] v4 model loaded successfully (Pre-Norm + RoPE + SwiGLU + tied).\n";
+        return;
     }
 
     // Read token embeddings

@@ -98,30 +98,89 @@ def http_get(url, headers=None, timeout=60):
         return resp.read()
 
 
+# Common HTML tag names (avoids stripping code generics like Vec<T>, Rc<List>, map<string,int>).
+_HTML_TAGS = (
+    r"a|abbr|b|blockquote|br|button|caption|code|col|colgroup|dd|div|dl|dt|em|figcaption|"
+    r"figure|footer|form|h[1-6]|head|header|hr|html|i|iframe|img|input|kbd|label|li|link|"
+    r"main|mark|meta|nav|ol|p|pre|script|section|small|span|strong|style|sub|summary|sup|"
+    r"table|tbody|td|tfoot|th|thead|tr|u|ul|var"
+)
+_HTML_TAG_RE = re.compile(rf"</?(?:{_HTML_TAGS})(?:\s+[^>]*)?/?>", flags=re.I)
+_PEP_HEADER_RE = re.compile(
+    r"^(?:PEP|Title|Author|Sponsor|BDFL-Delegate|Discussions-To|Status|Type|Topic|"
+    r"Created|Python-Version|Post-History|Resolution|Replaces|Superseded-By|Requires|"
+    r"Content-Type|Last-Modified|Version)\s*:.*$",
+    flags=re.M | re.I,
+)
+_ASCII_MAP = str.maketrans({
+    "\u2018": "'", "\u2019": "'", "\u201c": '"', "\u201d": '"',
+    "\u2013": "-", "\u2014": "-", "\u2026": "...", "\u00a0": " ",
+})
+
+
 def clean_text(text, is_rst=False):
-    text = text.replace("\r\n", "\n").replace("\r", "\n")
-    if is_rst:
-        # Remove noisy RST reference boilerplate headers without touching prose/code.
-        text = re.sub(r"\.\. _[^:]+:\s*\n", "", text)
-    # Strip HTML comments and excessive markdown horizontal rules.
+    text = text.replace("\r\n", "\n").replace("\r", "\n").translate(_ASCII_MAP)
+    # Strip HTML comments and real HTML tags (preserving code generics like Vec<T>).
     text = re.sub(r"<!--.*?-->", " ", text, flags=re.S)
+    text = re.sub(r"<(script|style)\b[^>]*>.*?</\1>", " ", text, flags=re.S | re.I)
+    text = _HTML_TAG_RE.sub(" ", text)
+    # Strip mdBook macros ({{#rustdoc_include ...}}, {{#include ...}}, etc.).
+    text = re.sub(r"\{\{#[^}]*\}\}", " ", text)
+    # Convert markdown links [label](url) -> label; drop markdown images ![alt](url).
+    text = re.sub(r"!\[[^\]]*\]\([^)]*\)", " ", text)
+    text = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", text)
+    # Strip bare URLs.
+    text = re.sub(r"https?://\S+", " ", text)
+    # Strip RST directives, label anchors, inline role wrappers, and PEP email headers.
+    text = _PEP_HEADER_RE.sub("", text)
+    text = re.sub(r"^\s*\.\.\s+[^\n]*$", "", text, flags=re.M)
+    if is_rst:
+        text = re.sub(r":[a-z][a-z\-]*:`(?:[^<`]*<([^`>]+)>|([^`]+))`", lambda m: m.group(1) or m.group(2), text)
+    # Strip empty code fences left after macro removal.
+    text = re.sub(r"```[a-zA-Z0-9_,+\-]*\s*```", " ", text)
+    # Drop markdown/RST horizontal divider lines and pipe-table separator rows.
+    cleaned_lines = []
+    for line in text.split("\n"):
+        s = line.strip()
+        if not s:
+            cleaned_lines.append("")
+            continue
+        if re.fullmatch(r"[\-=*~`_+:|#\s]{3,}", s):
+            continue
+        if s.startswith("|") and s.count("|") >= 3 and re.fullmatch(r"[|\-:=\s]+", s):
+            continue
+        # Strip leading markdown heading hashes & RST option indent noise.
+        line = re.sub(r"^#{1,6}\s+", "", line)
+        cleaned_lines.append(line)
+    text = "\n".join(cleaned_lines)
     text = re.sub(r"[ \t]+", " ", text)
     text = re.sub(r"\n{3,}", "\n\n", text)
     return text.strip()
 
 
-def chunk_to_lines(text, max_chars=2400, min_chars=80):
+def _is_noisy_paragraph(para):
+    if len(para) < 30:
+        return True
+    # Drop pipe-heavy markdown tables & symbol-soup lines.
+    punct_junk = sum(1 for c in para if c in "|-=*~")
+    if punct_junk / len(para) > 0.18:
+        return True
+    if para.count("|") >= 5:
+        return True
+    return False
+
+
+def chunk_to_lines(text, max_chars=2400, min_chars=80, is_rst=False):
     """Split long docs into clean single-line chunks suitable for prepare_training."""
-    text = clean_text(text)
+    text = clean_text(text, is_rst=is_rst)
     if len(text) < min_chars:
         return []
     paragraphs = [re.sub(r"\s+", " ", p).strip() for p in text.split("\n\n")]
+    paragraphs = [p for p in paragraphs if p and not _is_noisy_paragraph(p)]
     chunks = []
     buf = []
     buf_len = 0
     for para in paragraphs:
-        if not para:
-            continue
         if len(para) > max_chars:
             # Break oversized paragraph on sentence/space boundaries.
             words = para.split(" ")
@@ -237,7 +296,7 @@ def fetch_github_docs(name, max_chunks, seed, github_token=None):
                     continue
                 raw = fh.read().decode("utf-8", errors="ignore")
                 is_rst = m.name.lower().endswith(".rst")
-                doc_chunks = chunk_to_lines(clean_text(raw, is_rst=is_rst))
+                doc_chunks = chunk_to_lines(raw, is_rst=is_rst)
                 if doc_chunks:
                     files_read += 1
                     lines.extend(doc_chunks)
@@ -305,7 +364,7 @@ def fetch_qa_optional(count):
             if not instr or not out:
                 continue
             q = f"{instr} {inp}".strip() if inp else instr
-            text = f"Question: {q} Answer: {out}"
+            text = f"<|user|> {q} <|assistant|> {out}"
             if 40 <= len(text) <= 2400:
                 lines.append(text)
                 if len(lines) >= count:

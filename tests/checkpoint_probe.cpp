@@ -9,7 +9,7 @@ int main(int argc, char** argv) {
     try {
         std::ifstream in(argv[1], std::ios::binary);
         int header[7]{};
-        if (!in.read(reinterpret_cast<char*>(header), sizeof(header)) || header[0] != -3)
+        if (!in.read(reinterpret_cast<char*>(header), sizeof(header)) || (header[0] != -3 && header[0] != -4))
             throw std::runtime_error("Invalid header");
         TransformerConfig c;
         c.vocab_size=header[1]; c.embedding_dim=header[2]; c.num_layers=header[3]; c.num_heads=header[4]; c.ff_dim=header[5]; c.max_seq_length=header[6];

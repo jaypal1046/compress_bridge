@@ -110,15 +110,22 @@ private:
             std::vector<float> ln1_beta;
             std::vector<float> ln2_gamma;
             std::vector<float> ln2_beta;
+
+            // v4 SwiGLU feed-forward (unused for v3)
+            std::vector<std::vector<float>> w_gate;  // [embedding_dim, ff_dim]
+            std::vector<std::vector<float>> w_up;    // [embedding_dim, ff_dim]
+            std::vector<std::vector<float>> w_down;  // [ff_dim, embedding_dim]
         };
 
         std::vector<Layer> layers;
 
-        // Output head
+        // Output head (v3) / final RMSNorm gamma (v4, tied embeddings)
         std::vector<std::vector<float>> output_projection;  // [embedding_dim, vocab_size]
+        std::vector<float> final_norm_gamma;                // [embedding_dim]
     };
 
     Weights weights_;
+    bool is_v4_ = false;
 
     // Canonical FP32 training/inference path. Legacy acceleration experiments are separate.
     using Matrix = std::vector<std::vector<float>>;
@@ -129,6 +136,7 @@ private:
     struct ParameterRow { std::string name; size_t row; std::vector<float>* values; };
     std::vector<ParameterRow> parameter_rows();
     Matrix reference_forward(const std::vector<int>& tokens, std::vector<ReferenceLayerCache>* caches = nullptr);
+    Matrix reference_forward_v4(const std::vector<int>& tokens);
     float reference_gradients(const std::vector<int>& tokens, const std::vector<int>& targets);
     void apply_reference_gradients(float learning_rate);
     friend struct ModelTestAccess;

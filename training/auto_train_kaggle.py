@@ -333,6 +333,8 @@ def main():
             train_cmd.extend(["--resume", prior_ckpt])
             if do_rollback:
                 train_cmd.append("--restore-best")
+        if run_qa > 0 and stage.get("id") == "stage4_qa_tuning":
+            train_cmd.append("--sft-mode")
         run(*train_cmd)
         safe_remove(tokens, "tokenized training files")
 

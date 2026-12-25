@@ -3,6 +3,7 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import shutil
 import struct
 import time
@@ -91,6 +92,8 @@ class CompressBridge(nn.Module):
     def load_cpp(cls, path):
         with Path(path).open("rb") as f:
             header = struct.unpack("<7i", f.read(28))
+            if header[0] == -4:
+                return CompressBridgeV4.load_cpp(path)
             if header[0] != -3:
                 raise ValueError("Unsupported checkpoint version")
             model = cls(header[1:])
@@ -105,6 +108,134 @@ class CompressBridge(nn.Module):
         return model
 
 
+class BlockV4(nn.Module):
+    """Modern Llama/Qwen-style block: Pre-Norm RMSNorm (gamma only), RoPE, SwiGLU FFN, dropout."""
+
+    def __init__(self, d, heads, ff, dropout=0.0):
+        super().__init__()
+        self.heads = heads
+        self.dh = d // heads
+        if self.dh % 2 != 0:
+            raise ValueError("v4 RoPE requires even head dimension")
+        self.ln1_gamma = nn.Parameter(torch.ones(d))
+        self.query = nn.Parameter(torch.empty(d, d))
+        self.key = nn.Parameter(torch.empty(d, d))
+        self.value = nn.Parameter(torch.empty(d, d))
+        self.output = nn.Parameter(torch.empty(d, d))
+        self.ln2_gamma = nn.Parameter(torch.ones(d))
+        self.w_gate = nn.Parameter(torch.empty(d, ff))
+        self.w_up = nn.Parameter(torch.empty(d, ff))
+        self.w_down = nn.Parameter(torch.empty(ff, d))
+        self.drop = nn.Dropout(dropout)
+        for p in (self.query, self.key, self.value, self.output, self.w_gate, self.w_up, self.w_down):
+            nn.init.xavier_normal_(p)
+
+    @staticmethod
+    def norm(x, gamma):
+        return x * torch.rsqrt(x.square().mean(dim=-1, keepdim=True) + 1e-5) * gamma
+
+    @staticmethod
+    def apply_rope(t, cos, sin):
+        # t: [B, H, T, dh]; interleaved (2i, 2i+1) rotation matching C++ reference_forward_v4.
+        t_even = t[..., 0::2]
+        t_odd = t[..., 1::2]
+        out_even = t_even * cos - t_odd * sin
+        out_odd = t_even * sin + t_odd * cos
+        return torch.stack((out_even, out_odd), dim=-1).flatten(-2)
+
+    def forward(self, x, cos, sin):
+        b, t, d = x.shape
+        h1 = self.norm(x, self.ln1_gamma)
+
+        def proj(w):
+            return (h1 @ w).reshape(b, t, self.heads, self.dh).transpose(1, 2)
+
+        q = self.apply_rope(proj(self.query), cos, sin)
+        k = self.apply_rope(proj(self.key), cos, sin)
+        v = proj(self.value)
+        attn_drop = self.drop.p if self.training else 0.0
+        attn = F.scaled_dot_product_attention(q, k, v, is_causal=True, dropout_p=attn_drop)
+        x = x + self.drop(attn.transpose(1, 2).reshape(b, t, d) @ self.output)
+
+        h2 = self.norm(x, self.ln2_gamma)
+        ff = (F.silu(h2 @ self.w_gate) * (h2 @ self.w_up)) @ self.w_down
+        return x + self.drop(ff)
+
+
+class CompressBridgeV4(nn.Module):
+    """Compress Bridge v4 (format -4): Pre-Norm + RoPE + SwiGLU + tied embeddings + dropout."""
+
+    def __init__(self, config, dropout=0.0):
+        super().__init__()
+        v, d, layers, heads, ff, context = config
+        if min(config) <= 0 or d % heads or (d // heads) % 2:
+            raise ValueError("Invalid v4 model config (head_dim must be positive and even)")
+        self.config = tuple(config)
+        self.arch = "v4"
+        self.token_embeddings = nn.Parameter(torch.empty(v, d))
+        self.final_norm_gamma = nn.Parameter(torch.ones(d))
+        nn.init.normal_(self.token_embeddings, std=0.02)
+        self.layers = nn.ModuleList(BlockV4(d, heads, ff, dropout=dropout) for _ in range(layers))
+        self.drop = nn.Dropout(dropout)
+        dh = d // heads
+        inv_freq = 10000.0 ** (-torch.arange(0, dh, 2, dtype=torch.float32) / dh)
+        pos = torch.arange(context, dtype=torch.float32)
+        angles = torch.outer(pos, inv_freq)  # [context, dh/2]
+        self.register_buffer("rope_cos", angles.cos()[None, None, :, :], persistent=False)
+        self.register_buffer("rope_sin", angles.sin()[None, None, :, :], persistent=False)
+
+    def forward(self, token_ids):
+        t = token_ids.shape[1]
+        if not 0 < t <= self.config[-1]:
+            raise ValueError("Invalid context length")
+        x = self.drop(self.token_embeddings[token_ids])
+        cos = self.rope_cos[:, :, :t, :].to(dtype=x.dtype)
+        sin = self.rope_sin[:, :, :t, :].to(dtype=x.dtype)
+        for layer in self.layers:
+            x = layer(x, cos, sin)
+        x = BlockV4.norm(x, self.final_norm_gamma)
+        return F.linear(x, self.token_embeddings)
+
+    def checkpoint_parameters(self):
+        yield self.token_embeddings
+        yield self.final_norm_gamma
+        for l in self.layers:
+            yield from (l.ln1_gamma, l.query, l.key, l.value, l.output,
+                        l.ln2_gamma, l.w_gate, l.w_up, l.w_down)
+
+    def export_cpp(self, path):
+        path = Path(path)
+        tmp = path.with_suffix(".tmp")
+        with tmp.open("wb") as f:
+            f.write(struct.pack("<7i", -4, *self.config))
+            for p in self.checkpoint_parameters():
+                f.write(p.detach().cpu().numpy().astype("<f4", copy=False).tobytes())
+        tmp.replace(path)
+
+    @classmethod
+    def load_cpp(cls, path):
+        with Path(path).open("rb") as f:
+            header = struct.unpack("<7i", f.read(28))
+            if header[0] != -4:
+                raise ValueError("Unsupported v4 checkpoint version")
+            model = cls(header[1:])
+            with torch.no_grad():
+                for p in model.checkpoint_parameters():
+                    values = np.frombuffer(f.read(4 * p.numel()), dtype="<f4").copy()
+                    if values.size != p.numel():
+                        raise ValueError("Truncated v4 checkpoint")
+                    p.copy_(torch.from_numpy(values).reshape(p.shape))
+            if f.read(1):
+                raise ValueError("Trailing v4 checkpoint data")
+        return model
+
+
+def build_model(arch, config, dropout=0.0):
+    if arch == "v4":
+        return CompressBridgeV4(config, dropout=dropout)
+    return CompressBridge(config)
+
+
 def read_tokens(path, vocab):
     ids = np.fromfile(path, dtype="<u4").astype(np.int64)
     if len(ids) < 2 or ids.max() >= vocab:
@@ -112,6 +243,60 @@ def read_tokens(path, vocab):
     return torch.from_numpy(ids)
 
 
+def build_sft_mask(token_ids, tokenizer_path):
+    """Build bool mask: True only on assistant answer tokens between <|assistant|> and <EOS>/<|user|>.
+
+    Matches markers on decoded UTF-8 bytes per document so BPE merges across spaces never miss them.
+    """
+    _, _, id_to_token = load_bpe_tokenizer(tokenizer_path)
+    ids = token_ids.tolist()
+    n = len(ids)
+    mask = [False] * n
+    asst_marker = b"<|assistant|>"
+    user_marker = b"<|user|>"
+
+    doc_start = 0
+    while doc_start < n:
+        if ids[doc_start] == 2:  # <BOS>
+            doc_start += 1
+            continue
+        doc_end = doc_start
+        while doc_end < n and ids[doc_end] != 3 and ids[doc_end] != 2:
+            doc_end += 1
+        # Map each token inside this document to its byte span.
+        buf = bytearray()
+        spans = []
+        for idx in range(doc_start, doc_end):
+            tok_bytes = id_to_token.get(ids[idx], b"") if ids[idx] >= 4 else b""
+            s = len(buf)
+            buf.extend(tok_bytes)
+            spans.append((idx, s, len(buf)))
+        doc_bytes = bytes(buf)
+        pos = 0
+        while True:
+            a_pos = doc_bytes.find(asst_marker, pos)
+            if a_pos < 0:
+                break
+            ans_start = a_pos + len(asst_marker)
+            u_pos = doc_bytes.find(user_marker, ans_start)
+            ans_end = u_pos if u_pos >= 0 else len(doc_bytes)
+            for idx, s, e in spans:
+                if s >= ans_start and e <= ans_end:
+                    mask[idx] = True
+            if doc_end < n and ids[doc_end] == 3 and ans_end == len(doc_bytes):
+                mask[doc_end] = True  # also teach the model when to stop (<EOS>)
+            pos = ans_end
+        doc_start = doc_end + 1
+    return torch.tensor(mask, dtype=torch.bool)
+
+
+def batch_with_mask(data, mask, context, batch_size, rng, device):
+    n = min(context, len(data) - 1)
+    starts = torch.randint(len(data) - n, (batch_size,), generator=rng)
+    indices = starts[:, None] + torch.arange(n + 1)
+    tokens = data[indices].to(device)
+    m = mask[indices[:, 1:]].to(device)
+    return tokens[:, :-1], tokens[:, 1:], m
 def batch(data, context, batch_size, rng, device):
     n = min(context, len(data) - 1)
     starts = torch.randint(len(data) - n, (batch_size,), generator=rng)
@@ -234,8 +419,8 @@ EVAL_PROMPTS = [
     ("Knowledge", "In computer science, an algorithm is"),
     ("Code", "def binary_search(items, target):"),
     ("Code", "fn main() {"),
-    ("Q&A", "Question: What is Python? Answer:"),
-    ("Q&A", "Question: How does HTTP work? Answer:"),
+    ("Q&A", "<|user|> What is Python? <|assistant|>"),
+    ("Q&A", "<|user|> How does HTTP work? <|assistant|>"),
 ]
 
 
@@ -325,35 +510,72 @@ MODEL_PRESETS = {
 
 
 def training(args):
-    torch.manual_seed(args.seed)
-    if args.device == "cuda" and not torch.cuda.is_available():
-        raise RuntimeError("CUDA requested but no GPU is attached; select a Kaggle GPU accelerator")
-    device = torch.device(args.device)
+    # Optional torchrun DDP (e.g. `torchrun --nproc_per_node=2 training/train_gpu.py --ddp ...`).
+    ddp = "RANK" in os.environ and "WORLD_SIZE" in os.environ and int(os.environ["WORLD_SIZE"]) > 1
+    if ddp:
+        import torch.distributed as dist
+        from torch.nn.parallel import DistributedDataParallel as DDP
+        rank = int(os.environ["RANK"])
+        local_rank = int(os.environ.get("LOCAL_RANK", rank))
+        world_size = int(os.environ["WORLD_SIZE"])
+        backend = "nccl" if (args.device == "cuda" and torch.cuda.is_available()) else "gloo"
+        dist.init_process_group(backend=backend)
+        if args.device == "cuda":
+            torch.cuda.set_device(local_rank)
+            device = torch.device(f"cuda:{local_rank}")
+        else:
+            device = torch.device("cpu")
+        is_main = rank == 0
+    else:
+        rank = 0
+        world_size = 1
+        is_main = True
+        if args.device == "cuda" and not torch.cuda.is_available():
+            raise RuntimeError("CUDA requested but no GPU is attached; select a Kaggle GPU accelerator")
+        device = torch.device(args.device)
+
+    torch.manual_seed(args.seed + rank)
     if device.type == "cpu":
         torch.set_num_threads(min(4, torch.get_num_threads()))
     meta = json.loads((args.data / "metadata.json").read_text())
     v = meta["vocab_size"]
     size_key = "tiny" if args.tiny else args.size
     config = (v, *MODEL_PRESETS[size_key])
+    arch = args.arch
+    dropout = args.dropout if args.dropout is not None else (0.1 if arch == "v4" else 0.0)
     train = read_tokens(args.data / "train_tokens.bin", v)
     val = read_tokens(args.data / "validation_tokens.bin", v)
     tok_bytes = (args.data / "tokenizer.bin").read_bytes()
     tok_hash = hashlib.sha256(tok_bytes).hexdigest()
+    train_mask = None
+    if args.sft_mode:
+        train_mask = build_sft_mask(train, args.data / "tokenizer.bin")
+        active = int(train_mask.sum().item())
+        if active == 0:
+            if is_main:
+                print("Warning: --sft-mode found 0 <|assistant|> tokens; falling back to full causal loss.", flush=True)
+            train_mask = None
+        elif is_main:
+            print(f"SFT loss masking active: training on {active:,}/{len(train):,} tokens ({100.0 * active / len(train):.1f}% assistant-only)", flush=True)
     digest = hashlib.sha256()
     for name in ("train_tokens.bin", "validation_tokens.bin", "tokenizer.bin"):
         digest.update((args.data / name).read_bytes())
     data_hash = digest.hexdigest()
-    model = CompressBridge(config).to(device)
-    opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.01)
+    raw_model = build_model(arch, config, dropout=dropout).to(device)
+    model = DDP(raw_model, device_ids=[device.index]) if (ddp and device.type == "cuda") else raw_model
+    opt = torch.optim.AdamW(raw_model.parameters(), lr=args.lr, weight_decay=0.01)
     use_amp = bool(args.amp and device.type == "cuda")
-    if args.amp and device.type != "cuda":
+    if args.amp and device.type != "cuda" and is_main:
         print("Note: --amp requested on CPU; running in FP32.", flush=True)
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
     min_lr = args.min_lr if args.min_lr is not None else args.lr * 0.1
-    rng = torch.Generator().manual_seed(args.seed)
-    args.output.mkdir(parents=True, exist_ok=True)
-    if args.data.resolve() != args.output.resolve():
-        shutil.copyfile(args.data / "tokenizer.bin", args.output / "tokenizer.bin")
+    rng = torch.Generator().manual_seed(args.seed + rank)
+    if is_main:
+        args.output.mkdir(parents=True, exist_ok=True)
+        if args.data.resolve() != args.output.resolve():
+            shutil.copyfile(args.data / "tokenizer.bin", args.output / "tokenizer.bin")
+    if ddp:
+        dist.barrier()
     log = []
     step = 0
     best_val = math.inf
@@ -364,6 +586,8 @@ def training(args):
         ckpt = torch.load(args.resume, map_location="cpu", weights_only=True)
         if tuple(ckpt["config"]) != config:
             raise ValueError("Checkpoint/model config mismatch")
+        if ckpt.get("arch", "v3") != arch:
+            raise ValueError(f"Checkpoint arch ({ckpt.get('arch', 'v3')}) != requested --arch {arch}")
         if ckpt.get("tokenizer_sha256") and ckpt["tokenizer_sha256"] != tok_hash:
             raise ValueError("Tokenizer mismatch on resume; reuse the original tokenizer.bin from the checkpoint")
         last_metric_val = ckpt["metrics"][-1]["validation_loss"] if ckpt.get("metrics") else None
@@ -378,10 +602,11 @@ def training(args):
             )
         )
         if auto_recover and ckpt.get("best_model"):
-            print(f"Auto-rollback: restoring best_model weights (best val {saved_best:.4f} vs last {last_metric_val:.4f}).", flush=True)
-            model.load_state_dict(ckpt["best_model"])
+            if is_main:
+                print(f"Auto-rollback: restoring best_model weights (best val {saved_best:.4f} vs last {last_metric_val:.4f}).", flush=True)
+            raw_model.load_state_dict(ckpt["best_model"])
         else:
-            model.load_state_dict(ckpt["model"])
+            raw_model.load_state_dict(ckpt["model"])
             opt.load_state_dict(ckpt["optimizer"])
             if use_amp and ckpt.get("scaler"):
                 scaler.load_state_dict(ckpt["scaler"])
@@ -394,15 +619,17 @@ def training(args):
         best_model = ckpt["best_model"]
         prior_seconds = float(ckpt.get("total_train_seconds", 0.0))
         prior_tokens = int(ckpt.get("total_tokens_seen", 0))
-        best = CompressBridge(config)
-        best.load_state_dict(best_model)
-        best.export_cpp(args.output / "weights.bin")
-    param_count = sum(p.numel() for p in model.parameters())
-    gpu_name = torch.cuda.get_device_name(0) if device.type == "cuda" else "CPU"
-    eff_batch = args.batch_size * args.grad_accum
-    print(f"Device: {device} ({gpu_name}); amp={use_amp}; batch={args.batch_size}x{args.grad_accum} (eff {eff_batch}); parameters: {param_count:,}; train tokens: {len(train):,}; validation tokens: {len(val):,}", flush=True)
-    if args.resume:
-        print(f"Resumed from step {step:,} (prior {prior_seconds / 3600:.2f} hr, best val {best_val:.4f})", flush=True)
+        if is_main:
+            best = build_model(arch, config)
+            best.load_state_dict(best_model)
+            best.export_cpp(args.output / "weights.bin")
+    param_count = sum(p.numel() for p in raw_model.parameters())
+    gpu_name = torch.cuda.get_device_name(device) if device.type == "cuda" else "CPU"
+    eff_batch = args.batch_size * args.grad_accum * world_size
+    if is_main:
+        print(f"Arch: {arch}; device: {device} ({gpu_name}, world={world_size}); amp={use_amp}; dropout={dropout}; sft={train_mask is not None}; batch={args.batch_size}x{args.grad_accum}x{world_size} (eff {eff_batch}); parameters: {param_count:,}; train tokens: {len(train):,}; validation tokens: {len(val):,}", flush=True)
+        if args.resume:
+            print(f"Resumed from step {step:,} (prior {prior_seconds / 3600:.2f} hr, best val {best_val:.4f})", flush=True)
 
     session_start = time.monotonic()
     last_save_time = session_start
@@ -416,11 +643,13 @@ def training(args):
 
     def save(final=False):
         nonlocal best_val, best_model, last_save_time, no_improve_evals, should_stop_early
+        if not is_main:
+            return
         elapsed = time.monotonic() - session_start
         tok_per_sec = session_tokens / elapsed if elapsed > 0 else 0.0
         total_seconds = prior_seconds + elapsed
         total_tokens = prior_tokens + session_tokens
-        loss = evaluate(model, val, config[-1], args.batch_size, device)
+        loss = evaluate(raw_model, val, config[-1], args.batch_size, device)
         bpb = (loss / math.log(2.0)) / val_bpt if val_bpt else None
         now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
         metric = {
@@ -441,19 +670,20 @@ def training(args):
         if loss < best_val:
             best_val = loss
             no_improve_evals = 0
-            best_model = {name: value.detach().cpu().clone() for name, value in model.state_dict().items()}
-            model.export_cpp(args.output / "weights.bin")
+            best_model = {name: value.detach().cpu().clone() for name, value in raw_model.state_dict().items()}
+            raw_model.export_cpp(args.output / "weights.bin")
         elif session_steps > 0:
             no_improve_evals += 1
             if args.patience > 0 and no_improve_evals >= args.patience:
                 print(f"Early stopping: val loss did not improve for {no_improve_evals} consecutive evals (best {best_val:.4f}).", flush=True)
                 should_stop_early = True
-        model.export_cpp(args.output / "last_weights.bin")
+        raw_model.export_cpp(args.output / "last_weights.bin")
         state = {
+            "arch": arch,
             "config": config,
             "data_hash": data_hash,
             "tokenizer_sha256": tok_hash,
-            "model": model.state_dict(),
+            "model": raw_model.state_dict(),
             "optimizer": opt.state_dict(),
             "step": step,
             "rng": rng.get_state(),
@@ -469,7 +699,7 @@ def training(args):
         torch.save(state, tmp)
         tmp.replace(args.output / "last.pt")
         (args.output / "metrics.json").write_text(json.dumps(log, indent=2) + "\n", encoding="utf-8")
-        samples = generate_samples(model, args.output / "tokenizer.bin", device) if (final or should_stop_early or args.sample_on_eval) else []
+        samples = generate_samples(raw_model, args.output / "tokenizer.bin", device) if (final or should_stop_early or args.sample_on_eval) else []
         summary = {
             "updated_utc": now_utc,
             "device": str(device),
@@ -479,6 +709,7 @@ def training(args):
             "current_lr": current_lr,
             "tokens_per_sec": round(tok_per_sec, 1),
             "config": list(config),
+            "arch": arch,
             "parameters": param_count,
             "step": step,
             "session_steps": session_steps,
@@ -517,17 +748,29 @@ def training(args):
             group["lr"] = current_lr
         opt.zero_grad(set_to_none=True)
         accum_loss = 0.0
+        did_backward = False
         for _ in range(args.grad_accum):
-            x, y = batch(train, config[-1], args.batch_size, rng, device)
-            with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
-                loss = F.cross_entropy(model(x).reshape(-1, v), y.reshape(-1))
+            if train_mask is not None:
+                x, y, m = batch_with_mask(train, train_mask, config[-1], args.batch_size, rng, device)
+                if not m.any():
+                    continue
+                targets = y.masked_fill(~m, -100)
+                with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
+                    loss = F.cross_entropy(model(x).reshape(-1, v), targets.reshape(-1), ignore_index=-100)
+            else:
+                x, y = batch(train, config[-1], args.batch_size, rng, device)
+                with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
+                    loss = F.cross_entropy(model(x).reshape(-1, v), y.reshape(-1))
             if not torch.isfinite(loss):
                 raise RuntimeError("Non-finite training loss")
             scaler.scale(loss / args.grad_accum).backward()
+            did_backward = True
             accum_loss += float(loss.item())
-            session_tokens += x.numel()
+            session_tokens += x.numel() * world_size
+        if not did_backward:
+            continue
         scaler.unscale_(opt)
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=not use_amp)
+        torch.nn.utils.clip_grad_norm_(raw_model.parameters(), 1.0, error_if_nonfinite=not use_amp)
         scaler.step(opt)
         scaler.update()
         step += 1
@@ -537,12 +780,16 @@ def training(args):
         is_end = step == end
         due_time_save = args.save_every_seconds > 0 and (now - last_save_time) >= args.save_every_seconds
         if is_end or step % args.eval_interval == 0 or due_time_save:
-            print(f"Step {step}: train loss {last_train_loss:.4f} | lr {current_lr:.2e}", flush=True)
+            if is_main:
+                print(f"Step {step}: train loss {last_train_loss:.4f} | lr {current_lr:.2e}", flush=True)
             save(final=is_end)
     else:
-        if not (args.output / "TRAINING_STATUS.md").is_file():
+        if is_main and not (args.output / "TRAINING_STATUS.md").is_file():
             save(final=True)
-    print(f"Best held-out loss: {best_val:.4f}", flush=True)
+    if is_main:
+        print(f"Best held-out loss: {best_val:.4f}", flush=True)
+    if ddp:
+        dist.destroy_process_group()
 
 
 def main(argv=None):
@@ -552,6 +799,8 @@ def main(argv=None):
     p.add_argument("--device", choices=["cpu", "cuda"], default="cuda")
     p.add_argument("--tiny", action="store_true", help="Alias for --size tiny")
     p.add_argument("--size", choices=tuple(MODEL_PRESETS), default="small", help="Model scaling preset (default: small ~3.8M)")
+    p.add_argument("--arch", choices=("v3", "v4"), default="v3", help="Model architecture: v3 (default, compatible) or v4 (Pre-Norm + RoPE + SwiGLU + tied)")
+    p.add_argument("--dropout", type=float, default=None, help="Dropout rate (default: 0.0 for v3, 0.1 for v4)")
     p.add_argument("--steps", type=int, default=500)
     p.add_argument("--batch-size", type=int, default=32)
     p.add_argument("--eval-interval", type=int, default=100)
@@ -564,6 +813,7 @@ def main(argv=None):
     p.add_argument("--patience", type=int, default=0, help="Early-stop after N consecutive evals without val loss improvement (0 = disabled)")
     p.add_argument("--save-every-seconds", type=int, default=600, help="Crash-safe checkpoint interval in seconds (0 = disabled)")
     p.add_argument("--sample-on-eval", action="store_true", help="Generate text samples at every eval, not only final save")
+    p.add_argument("--sft-mode", action="store_true", help="Compute loss ONLY on assistant tokens between <|assistant|> and <EOS>/<|user|>")
     p.add_argument("--amp", action="store_true", help="Enable FP16 mixed precision on CUDA (exports FP32 weights)")
     p.add_argument("--grad-accum", type=int, default=1, help="Gradient accumulation micro-steps")
     p.add_argument("--warmup-steps", type=int, default=0, help="Linear LR warmup steps")

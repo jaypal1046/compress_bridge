@@ -29,9 +29,9 @@ def read_weights_header(path: Path):
     if len(raw) != 28:
         raise ValueError(f"Truncated weights header: {path}")
     version, v, d, layers, heads, ff, ctx = struct.unpack("<7i", raw)
-    if version != -3:
-        raise ValueError(f"Unsupported checkpoint version {version} (expected -3)")
-    return {"vocab": v, "d_model": d, "layers": layers, "heads": heads, "ff": ff, "context": ctx}
+    if version not in (-3, -4):
+        raise ValueError(f"Unsupported checkpoint version {version} (expected -3 or -4)")
+    return {"arch": "v4" if version == -4 else "v3", "vocab": v, "d_model": d, "layers": layers, "heads": heads, "ff": ff, "context": ctx}
 
 
 def pull_from_kaggle(dest: Path, from_kernel: bool):
