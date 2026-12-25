@@ -18,7 +18,7 @@ OWNER = os.environ.get("KAGGLE_OWNER", "jaypal1046")
 REPO = os.environ.get("CB_REPO", "jaypal1046/compress_bridge")
 BRANCH = os.environ.get("CB_BRANCH", "main")
 KERNEL = os.environ.get("KAGGLE_KERNEL", f"{OWNER}/compress-bridge-v3-auto-train")
-CHECKPOINT = os.environ.get("CB_CHECKPOINT_DATASET", f"{OWNER}/compress-bridge-v3-checkpoints")
+CHECKPOINT = os.environ.get("CB_CHECKPOINT_DATASET", f"{OWNER}/compress-bridge-v4-checkpoints")
 REQUIRED_FILES = ("last.pt", "weights.bin", "tokenizer.bin", "validation.txt", "metrics.json", "TRAINING_STATUS.md")
 OPTIONAL_FILES = ("last_weights.bin", "run_summary.json", "dataset_manifest.json", "curriculum_state.json", "seen_hashes.txt", "source_revision.txt")
 
@@ -95,8 +95,8 @@ subprocess.run([sys.executable, str(boot / "training/auto_train_kaggle.py")], ch
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--max-seconds", type=int, default=14400, help="Nightly GPU training budget (default 14400 = 4h)")
-    parser.add_argument("--batch-size", type=int, default=32)
-    parser.add_argument("--merges", type=int, default=1024)
+    parser.add_argument("--batch-size", type=int, default=16)
+    parser.add_argument("--merges", type=int, default=7932)
     parser.add_argument("--sources", default="wikipedia,rust,go,python,js,typescript,git")
     parser.add_argument("--wiki-articles", type=int, default=120)
     parser.add_argument("--accelerator", default="NvidiaTeslaT4")
@@ -183,9 +183,9 @@ def main():
 
         meta = {
             "id": CHECKPOINT,
-            "title": "Compress Bridge v3 checkpoints",
+            "title": "Compress Bridge v4 checkpoints",
             "licenses": [{"name": "other"}],
-            "description": "Private resumable Compress Bridge v3 training checkpoints.",
+            "description": "Private resumable Compress Bridge v4 (Pre-Norm + RoPE + SwiGLU + tied) training checkpoints.",
         }
         (checkpoint_dir / "dataset-metadata.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
         if dataset_exists(CHECKPOINT):

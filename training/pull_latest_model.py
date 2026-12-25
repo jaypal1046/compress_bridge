@@ -16,9 +16,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 OWNER = os.environ.get("KAGGLE_OWNER", "jaypal1046")
-DATASET = os.environ.get("CB_CHECKPOINT_DATASET", f"{OWNER}/compress-bridge-v3-checkpoints")
+DATASET = os.environ.get("CB_CHECKPOINT_DATASET", f"{OWNER}/compress-bridge-v4-checkpoints")
 KERNEL = os.environ.get("KAGGLE_KERNEL", f"{OWNER}/compress-bridge-v3-auto-train")
-DEFAULT_STATE = ROOT / "models" / "latest-v3"
+DEFAULT_STATE = ROOT / "models" / "latest-v4"
 DEFAULT_BIN = ROOT / "build" / "dev" / ("interactive_brain.exe" if os.name == "nt" else "interactive_brain")
 SYNC_FILES = ("weights.bin", "tokenizer.bin", "TRAINING_STATUS.md", "run_summary.json", "curriculum_state.json", "metrics.json")
 

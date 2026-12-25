@@ -24,14 +24,15 @@ from pathlib import Path
 REPO_SLUG = os.environ.get("CB_REPO", "jaypal1046/compress_bridge")
 BRANCH = os.environ.get("CB_BRANCH", "main")
 RESULTS_BRANCH = os.environ.get("CB_RESULTS_BRANCH", "training-results")
-CHECKPOINT_DATASET = os.environ.get("CB_CHECKPOINT_DATASET", "jaypal1046/compress-bridge-v3-checkpoints")
+CHECKPOINT_DATASET = os.environ.get("CB_CHECKPOINT_DATASET", "jaypal1046/compress-bridge-v4-checkpoints")
 
-# 4 hr/night x 7 nights = 28 hr/week (leaves 2 hr/week buffer for setup/tests under 30 hr/week GPU quota).
+# 4 hr/night (2 x 2 hr sessions) = 28 hr/week, safely under Kaggle's 30 hr/week GPU quota.
 MAX_SECONDS = int(os.environ.get("CB_MAX_SECONDS", "14400"))
-BATCH_SIZE = int(os.environ.get("CB_BATCH_SIZE", "32"))
-MERGES = int(os.environ.get("CB_MERGES", "1024"))
-MODEL_SIZE = os.environ.get("CB_MODEL_SIZE", "small")
-LR = os.environ.get("CB_LR", "3e-4")
+BATCH_SIZE = int(os.environ.get("CB_BATCH_SIZE", "16"))
+MERGES = int(os.environ.get("CB_MERGES", "7932"))  # 4 special + 256 bytes + 7932 merges = 8,192 vocab
+MODEL_ARCH = os.environ.get("CB_ARCH", "v4")
+MODEL_SIZE = os.environ.get("CB_MODEL_SIZE", "medium")
+LR = os.environ.get("CB_LR", "5e-4")
 SOURCES = os.environ.get("CB_SOURCES", "wikipedia,rust,go,python,js,typescript,git")
 WIKI_ARTICLES = int(os.environ.get("CB_WIKI_ARTICLES", "120"))
 MAX_CHUNKS = int(os.environ.get("CB_MAX_CHUNKS_PER_SOURCE", "2000"))
@@ -229,15 +230,21 @@ def main():
             run_sources = stage["sources"]
             run_wiki = stage["wiki_articles"]
             run_chunks = stage["max_chunks_per_source"]
+            run_fineweb = stage.get("include_fineweb", 0)
+            run_code = stage.get("include_code", 0)
+            run_code_qa = stage.get("include_code_qa", 0)
             run_tinystories = stage["include_tinystories"]
             run_qa = stage.get("include_qa", 0)
             run_lr = f"{float(stage['lr']) * lr_scale:.6g}"
             run_batch = stage["batch_size"]
-            print(f"[event-loop] Tick #{loop_state['tick'] + 1} -> Stage {stage['order']}: {stage['name']} ({stage['id']}) | lr={run_lr} (scale={lr_scale}) | rollback={do_rollback}", flush=True)
+            print(f"[event-loop] Tick #{loop_state['tick'] + 1} -> Stage {stage['order']}: {stage['name']} ({stage['id']}) | arch={MODEL_ARCH} size={MODEL_SIZE} | lr={run_lr} (scale={lr_scale}) | rollback={do_rollback}", flush=True)
         else:
             run_sources = "wikipedia" if SMOKE else SOURCES
             run_wiki = 15 if SMOKE else WIKI_ARTICLES
             run_chunks = 50 if SMOKE else MAX_CHUNKS
+            run_fineweb = 0
+            run_code = 0
+            run_code_qa = 0
             run_tinystories = 0 if SMOKE else TINYSTORIES
             run_qa = 0
             run_lr = LR
@@ -246,22 +253,26 @@ def main():
         # Day 1 only: seed the shared tokenizer.bin + frozen validation.txt across ALL sources,
         # then immediately delete seed files to keep RAM & disk spotless.
         if not prior_tok and not SMOKE:
-            print("[microtask] Day 1: building shared tokenizer & frozen validation set from all sources...", flush=True)
+            print("[microtask] Day 1: building shared v4 tokenizer & frozen validation set from all sources...", flush=True)
             seed_data = work_root / "seed_data"
             seed_tokens = work_root / "seed_tokens"
             run(
                 sys.executable, repo / "training/fetch_internet_corpus.py",
                 "--output", seed_data,
                 "--sources", learning_loop.TOKENIZER_SEED_SOURCES,
-                "--wiki-articles", "80",
+                "--wiki-articles", "100",
                 "--max-chunks-per-source", "500",
-                "--include-tinystories", "1000",
+                "--include-fineweb", "1500",
+                "--include-code", "800",
+                "--include-code-qa", "800",
+                timeout=600,
             )
             prep_bin = work_root / "prepare_training"
             run("g++", "-O3", "-std=c++17", "-I", repo / "include",
                 repo / "training/prepare_training.cpp", repo / "src/bpe_tokenizer.cpp",
                 "-o", prep_bin)
-            run(prep_bin, seed_data / "train.txt", seed_tokens, str(MERGES), seed_data / "validation.txt", "1000")
+            # Fast indexed C++ BPE trains 8,192 vocab (7,932 merges) on 2,000 texts in just seconds!
+            run(prep_bin, seed_data / "train.txt", seed_tokens, str(MERGES), seed_data / "validation.txt", "2000", timeout=600)
             shutil.copyfile(seed_tokens / "tokenizer.bin", output / "tokenizer.bin")
             shutil.copyfile(seed_data / "validation.txt", output / "validation.txt")
             prior_tok = output / "tokenizer.bin"
@@ -276,6 +287,9 @@ def main():
             "--sources", run_sources,
             "--wiki-articles", str(run_wiki),
             "--max-chunks-per-source", str(run_chunks),
+            "--include-fineweb", str(run_fineweb),
+            "--include-code", str(run_code),
+            "--include-code-qa", str(run_code_qa),
             "--include-tinystories", str(run_tinystories),
             "--include-qa", str(run_qa),
         ]
@@ -316,6 +330,7 @@ def main():
             "--data", tokens,
             "--output", output,
             "--device", device,
+            "--arch", MODEL_ARCH,
             "--steps", "20" if SMOKE else "10000000",
             "--batch-size", str(run_batch),
             "--eval-interval", "10" if SMOKE else "500",
@@ -328,12 +343,12 @@ def main():
         else:
             train_cmd.extend(["--size", MODEL_SIZE])
             if device == "cuda":
-                train_cmd.extend(["--amp", "--grad-accum", "2", "--warmup-steps", "500", "--lr-decay-steps", "200000", "--max-epochs", "3", "--patience", "6"])
+                train_cmd.extend(["--amp", "--grad-accum", "4", "--warmup-steps", "500", "--lr-decay-steps", "200000", "--max-epochs", "3", "--patience", "6"])
         if prior_ckpt:
             train_cmd.extend(["--resume", prior_ckpt])
             if do_rollback:
                 train_cmd.append("--restore-best")
-        if run_qa > 0 and stage.get("id") == "stage4_qa_tuning":
+        if (run_qa > 0 or run_code_qa > 0) and stage.get("id") == "stage4_qa_tuning":
             train_cmd.append("--sft-mode")
         run(*train_cmd)
         safe_remove(tokens, "tokenized training files")

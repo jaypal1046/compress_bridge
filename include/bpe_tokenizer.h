@@ -1,6 +1,7 @@
 #ifndef BPE_TOKENIZER_H
 #define BPE_TOKENIZER_H
 
+#include <cstdint>
 #include <string>
 #include <vector>
 #include <unordered_map>
@@ -49,6 +50,9 @@ private:
     std::unordered_map<std::string, int> token_to_id_;
     std::unordered_map<int, std::string> id_to_token_;
     std::vector<Merge> merges_;
+    mutable std::unordered_map<uint64_t, std::pair<int, int>> merge_lookup_;
+    mutable size_t cached_merge_count_ = static_cast<size_t>(-1);
+    void ensure_merge_lookup() const;
 
     // Special tokens
     int pad_token_id_;
