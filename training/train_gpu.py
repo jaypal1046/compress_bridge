@@ -728,20 +728,41 @@ def training(args):
         write_status_report(args.output, summary)
         last_save_time = time.monotonic()
 
+    def sync_flag(flag):
+        """Broadcast rank 0's boolean control decision so all DDP ranks exit/save in lockstep."""
+        if not ddp:
+            return bool(flag)
+        t = torch.tensor([1 if flag else 0], dtype=torch.int32, device=device)
+        dist.broadcast(t, src=0)
+        return bool(t.item())
+
     if step == 0:
         save()
     end = step + args.steps
     max_session_tokens = int(args.max_epochs * len(train)) if args.max_epochs > 0 else 0
     while step < end:
-        if should_stop_early:
-            break
-        if args.max_seconds > 0 and (time.monotonic() - session_start) >= args.max_seconds:
-            print(f"Reached time budget ({args.max_seconds}s); saving checkpoint and exiting cleanly.", flush=True)
-            save(final=True)
-            break
-        if max_session_tokens > 0 and session_tokens >= max_session_tokens:
-            print(f"Reached epoch cap ({args.max_epochs} epochs / {session_tokens:,} tokens); saving checkpoint to prevent overfitting.", flush=True)
-            save(final=True)
+        # Synchronize stop decision across all DDP ranks before next forward/backward.
+        hit_time = is_main and args.max_seconds > 0 and (time.monotonic() - session_start) >= args.max_seconds
+        hit_epochs = is_main and max_session_tokens > 0 and session_tokens >= max_session_tokens
+        stop_code = 0
+        if is_main:
+            if should_stop_early:
+                stop_code = 1
+            elif hit_time:
+                stop_code = 2
+            elif hit_epochs:
+                stop_code = 3
+        if ddp:
+            st = torch.tensor([stop_code], dtype=torch.int32, device=device)
+            dist.broadcast(st, src=0)
+            stop_code = int(st.item())
+        if stop_code:
+            if stop_code == 2 and is_main:
+                print(f"Reached time budget ({args.max_seconds}s); saving checkpoint and exiting cleanly.", flush=True)
+                save(final=True)
+            elif stop_code == 3 and is_main:
+                print(f"Reached epoch cap ({args.max_epochs} epochs / {session_tokens:,} tokens); saving checkpoint to prevent overfitting.", flush=True)
+                save(final=True)
             break
         current_lr = compute_lr(step, args.lr, min_lr, args.warmup_steps, args.lr_decay_steps)
         for group in opt.param_groups:
@@ -751,12 +772,20 @@ def training(args):
         did_backward = False
         for _ in range(args.grad_accum):
             if train_mask is not None:
-                x, y, m = batch_with_mask(train, train_mask, config[-1], args.batch_size, rng, device)
+                for _retry in range(8):
+                    x, y, m = batch_with_mask(train, train_mask, config[-1], args.batch_size, rng, device)
+                    if m.any():
+                        break
                 if not m.any():
-                    continue
-                targets = y.masked_fill(~m, -100)
-                with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
-                    loss = F.cross_entropy(model(x).reshape(-1, v), targets.reshape(-1), ignore_index=-100)
+                    if ddp:
+                        with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
+                            loss = model(x).sum() * 0.0
+                    else:
+                        continue
+                else:
+                    targets = y.masked_fill(~m, -100)
+                    with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
+                        loss = F.cross_entropy(model(x).reshape(-1, v), targets.reshape(-1), ignore_index=-100)
             else:
                 x, y = batch(train, config[-1], args.batch_size, rng, device)
                 with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
@@ -776,13 +805,14 @@ def training(args):
         step += 1
         session_steps += 1
         last_train_loss = accum_loss / args.grad_accum
-        now = time.monotonic()
         is_end = step == end
-        due_time_save = args.save_every_seconds > 0 and (now - last_save_time) >= args.save_every_seconds
+        due_time_save = sync_flag(is_main and args.save_every_seconds > 0 and (time.monotonic() - last_save_time) >= args.save_every_seconds)
         if is_end or step % args.eval_interval == 0 or due_time_save:
             if is_main:
                 print(f"Step {step}: train loss {last_train_loss:.4f} | lr {current_lr:.2e}", flush=True)
             save(final=is_end)
+            if ddp:
+                should_stop_early = sync_flag(should_stop_early)
     else:
         if is_main and not (args.output / "TRAINING_STATUS.md").is_file():
             save(final=True)

@@ -322,16 +322,30 @@ def main():
         safe_remove(data, "raw training text")
         safe_remove(prep_bin, "prepare_training binary")
 
-        # 3. Train on GPU within strict nightly time budget (saves cleanly before timeout).
+        # 3. Train on GPU — automatically use ALL attached GPUs (T4 x2 DDP = ~1.8x faster!).
         import torch
-        device = "cuda" if torch.cuda.is_available() else "cpu"
+        gpu_count = torch.cuda.device_count() if torch.cuda.is_available() else 0
+        device = "cuda" if gpu_count >= 1 else "cpu"
         if device == "cuda":
-            print(f"GPU: {torch.cuda.get_device_name(0)}", flush=True)
+            names = [torch.cuda.get_device_name(i) for i in range(gpu_count)]
+            print(f"GPUs detected ({gpu_count}): {', '.join(names)}", flush=True)
         elif not SMOKE:
             raise RuntimeError("No GPU attached! Enable GPU accelerator (T4 x2 or P100) in Kaggle Notebook settings.")
 
-        train_cmd = [
-            sys.executable, repo / "training/train_gpu.py",
+        use_ddp = (gpu_count >= 2) and (not SMOKE)
+        if use_ddp:
+            # torchrun launches 1 process per GPU; keep effective batch=64 (16 x 2 x 2 = 64).
+            train_cmd = [
+                "torchrun", "--standalone", f"--nproc_per_node={gpu_count}",
+                repo / "training/train_gpu.py",
+            ]
+            grad_accum = "2"
+            print(f"[ddp] Launching multi-GPU training across {gpu_count} GPUs (~1.8x throughput)!", flush=True)
+        else:
+            train_cmd = [sys.executable, repo / "training/train_gpu.py"]
+            grad_accum = "4"
+
+        train_cmd.extend([
             "--data", tokens,
             "--output", output,
             "--device", device,
@@ -342,13 +356,13 @@ def main():
             "--lr", run_lr,
             "--max-seconds", "120" if SMOKE else str(MAX_SECONDS),
             "--save-every-seconds", "600",
-        ]
+        ])
         if SMOKE:
             train_cmd.append("--tiny")
         else:
             train_cmd.extend(["--size", MODEL_SIZE])
             if device == "cuda":
-                train_cmd.extend(["--amp", "--grad-accum", "4", "--warmup-steps", "500", "--lr-decay-steps", "200000", "--max-epochs", "3", "--patience", "6"])
+                train_cmd.extend(["--amp", "--grad-accum", grad_accum, "--warmup-steps", "500", "--lr-decay-steps", "200000", "--max-epochs", "3", "--patience", "6"])
         if prior_ckpt:
             train_cmd.extend(["--resume", prior_ckpt])
             if do_rollback:
