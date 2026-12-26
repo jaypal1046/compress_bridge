@@ -317,17 +317,44 @@ def fetch_github_docs(name, max_chunks, seed, github_token=None):
     }
 
 
-def fetch_tinystories_optional(count):
+def _load_offsets(path):
+    if path and path.is_file():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return {k: int(v) for k, v in data.items()}
+        except Exception:
+            pass
+    return {}
+
+
+def _save_offsets(path, offsets):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(offsets, indent=2) + "\n", encoding="utf-8")
+
+
+def _safe_skip_iter(ds, offset):
+    if offset > 0:
+        try:
+            return iter(ds.skip(offset)), offset
+        except Exception as exc:
+            print(f"[stream] skip({offset}) fallback to 0: {exc}", flush=True)
+    return iter(ds), 0
+
+
+def fetch_tinystories_optional(count, offset=0):
     try:
         from datasets import load_dataset
     except ImportError:
         print("[tinystories] 'datasets' package not installed; skipping.", flush=True)
-        return [], {"source": "roneneldan/TinyStories", "skipped": True, "chunks": 0}
+        return [], {"source": "roneneldan/TinyStories", "skipped": True, "chunks": 0}, offset
     ds = load_dataset("roneneldan/TinyStories", split="train", streaming=True)
-    it = iter(ds)
+    it, used_offset = _safe_skip_iter(ds, offset)
     lines = []
+    rows_read = 0
     try:
         for row in it:
+            rows_read += 1
             text = " ".join(row["text"].split())
             if len(text) >= 60:
                 lines.append(text[:2400])
@@ -342,25 +369,28 @@ def fetch_tinystories_optional(count):
                 pass
         del it, ds
         gc.collect()
-    return lines, {"source": "roneneldan/TinyStories", "license": "CDLA-Sharing-1.0", "chunks": len(lines)}
+    new_offset = (used_offset + rows_read) if lines else 0
+    return lines, {"source": "roneneldan/TinyStories", "license": "CDLA-Sharing-1.0", "chunks": len(lines), "offset_start": used_offset, "offset_end": new_offset}, new_offset
 
 
-def fetch_fineweb_edu_optional(count):
+def fetch_fineweb_edu_optional(count, offset=0):
     """Fetch clean educational English prose from HuggingFaceFW/fineweb-edu (sample-10BT)."""
     try:
         from datasets import load_dataset
     except ImportError:
         print("[fineweb_edu] 'datasets' package not installed; skipping.", flush=True)
-        return [], {"source": "HuggingFaceFW/fineweb-edu", "skipped": True, "chunks": 0}
+        return [], {"source": "HuggingFaceFW/fineweb-edu", "skipped": True, "chunks": 0}, offset
     try:
         ds = load_dataset("HuggingFaceFW/fineweb-edu", name="sample-10BT", split="train", streaming=True)
     except Exception as exc:
         print(f"[fineweb_edu] failed to load dataset: {exc}", flush=True)
-        return [], {"source": "HuggingFaceFW/fineweb-edu", "error": str(exc), "chunks": 0}
-    it = iter(ds)
+        return [], {"source": "HuggingFaceFW/fineweb-edu", "error": str(exc), "chunks": 0}, offset
+    it, used_offset = _safe_skip_iter(ds, offset)
     lines = []
+    rows_read = 0
     try:
         for row in it:
+            rows_read += 1
             text = clean_text(str(row.get("text", "")))
             if len(text) < 120:
                 continue
@@ -378,7 +408,8 @@ def fetch_fineweb_edu_optional(count):
                 pass
         del it, ds
         gc.collect()
-    return lines, {"source": "HuggingFaceFW/fineweb-edu (sample-10BT)", "license": "ODC-By-1.0", "chunks": len(lines)}
+    new_offset = (used_offset + rows_read) if lines else 0
+    return lines, {"source": "HuggingFaceFW/fineweb-edu (sample-10BT)", "license": "ODC-By-1.0", "chunks": len(lines), "offset_start": used_offset, "offset_end": new_offset}, new_offset
 
 
 def _strip_license_header(code):
@@ -393,22 +424,24 @@ def _strip_license_header(code):
     return "\n".join(lines[start:]).strip()
 
 
-def fetch_clean_code_optional(count):
+def fetch_clean_code_optional(count, offset=0):
     """Fetch clean deduplicated Python code from codeparrot/codeparrot-clean (non-gated)."""
     try:
         from datasets import load_dataset
     except ImportError:
         print("[code] 'datasets' package not installed; skipping.", flush=True)
-        return [], {"source": "codeparrot/codeparrot-clean", "skipped": True, "chunks": 0}
+        return [], {"source": "codeparrot/codeparrot-clean", "skipped": True, "chunks": 0}, offset
     try:
         ds = load_dataset("codeparrot/codeparrot-clean", split="train", streaming=True)
     except Exception as exc:
         print(f"[code] failed to load dataset: {exc}", flush=True)
-        return [], {"source": "codeparrot/codeparrot-clean", "error": str(exc), "chunks": 0}
-    it = iter(ds)
+        return [], {"source": "codeparrot/codeparrot-clean", "error": str(exc), "chunks": 0}, offset
+    it, used_offset = _safe_skip_iter(ds, offset)
     lines = []
+    rows_read = 0
     try:
         for row in it:
+            rows_read += 1
             if row.get("autogenerated"):
                 continue
             code = _strip_license_header(str(row.get("content", "")))
@@ -427,25 +460,28 @@ def fetch_clean_code_optional(count):
                 pass
         del it, ds
         gc.collect()
-    return lines, {"source": "codeparrot/codeparrot-clean", "license": "Apache-2.0 / MIT mix", "chunks": len(lines)}
+    new_offset = (used_offset + rows_read) if lines else 0
+    return lines, {"source": "codeparrot/codeparrot-clean", "license": "Apache-2.0 / MIT mix", "chunks": len(lines), "offset_start": used_offset, "offset_end": new_offset}, new_offset
 
 
-def fetch_code_qa_optional(count):
+def fetch_code_qa_optional(count, offset=0):
     """Fetch clean multi-language problem -> solution pairs (Magicoder-OSS-Instruct-75K, non-gated)."""
     try:
         from datasets import load_dataset
     except ImportError:
         print("[code_qa] 'datasets' package not installed; skipping.", flush=True)
-        return [], {"source": "ise-uiuc/Magicoder-OSS-Instruct-75K", "skipped": True, "chunks": 0}
+        return [], {"source": "ise-uiuc/Magicoder-OSS-Instruct-75K", "skipped": True, "chunks": 0}, offset
     try:
         ds = load_dataset("ise-uiuc/Magicoder-OSS-Instruct-75K", split="train", streaming=True)
     except Exception as exc:
         print(f"[code_qa] failed to load dataset: {exc}", flush=True)
-        return [], {"source": "ise-uiuc/Magicoder-OSS-Instruct-75K", "error": str(exc), "chunks": 0}
-    it = iter(ds)
+        return [], {"source": "ise-uiuc/Magicoder-OSS-Instruct-75K", "error": str(exc), "chunks": 0}, offset
+    it, used_offset = _safe_skip_iter(ds, offset)
     lines = []
+    rows_read = 0
     try:
         for row in it:
+            rows_read += 1
             prob = " ".join(str(row.get("problem", "")).split())
             sol = " ".join(str(row.get("solution", "")).split())
             if not prob or not sol:
@@ -463,25 +499,28 @@ def fetch_code_qa_optional(count):
                 pass
         del it, ds
         gc.collect()
-    return lines, {"source": "ise-uiuc/Magicoder-OSS-Instruct-75K", "license": "Apache-2.0", "chunks": len(lines)}
+    new_offset = (used_offset + rows_read) if lines else 0
+    return lines, {"source": "ise-uiuc/Magicoder-OSS-Instruct-75K", "license": "Apache-2.0", "chunks": len(lines), "offset_start": used_offset, "offset_end": new_offset}, new_offset
 
 
-def fetch_qa_optional(count):
+def fetch_qa_optional(count, offset=0):
     """Fetch clean text Q&A / instruction pairs (personal-use fine-tuning stage)."""
     try:
         from datasets import load_dataset
     except ImportError:
         print("[qa] 'datasets' package not installed; skipping.", flush=True)
-        return [], {"source": "yahma/alpaca-cleaned", "skipped": True, "chunks": 0}
+        return [], {"source": "yahma/alpaca-cleaned", "skipped": True, "chunks": 0}, offset
     try:
         ds = load_dataset("yahma/alpaca-cleaned", split="train", streaming=True)
     except Exception as exc:
         print(f"[qa] failed to load dataset: {exc}", flush=True)
-        return [], {"source": "yahma/alpaca-cleaned", "error": str(exc), "chunks": 0}
-    it = iter(ds)
+        return [], {"source": "yahma/alpaca-cleaned", "error": str(exc), "chunks": 0}, offset
+    it, used_offset = _safe_skip_iter(ds, offset)
     lines = []
+    rows_read = 0
     try:
         for row in it:
+            rows_read += 1
             instr = " ".join(str(row.get("instruction", "")).split())
             inp = " ".join(str(row.get("input", "")).split())
             out = " ".join(str(row.get("output", "")).split())
@@ -501,7 +540,8 @@ def fetch_qa_optional(count):
                 pass
         del it, ds
         gc.collect()
-    return lines, {"source": "yahma/alpaca-cleaned", "license": "CC-BY-NC-4.0 (personal use)", "chunks": len(lines)}
+    new_offset = (used_offset + rows_read) if lines else 0
+    return lines, {"source": "yahma/alpaca-cleaned", "license": "CC-BY-NC-4.0 (personal use)", "chunks": len(lines), "offset_start": used_offset, "offset_end": new_offset}, new_offset
 
 
 def short_hash(line):
@@ -562,35 +602,47 @@ def build_corpus(args):
                 print(f"[{name}] failed: {exc}", flush=True)
                 source_meta[name] = {"error": str(exc), "chunks": 0}
 
+    offsets = _load_offsets(args.offsets_file)
+    # Seed default offsets past Version #6/#7's first pass when upgrading from an older checkpoint without stream_offsets.json.
+    if args.seen_file and args.seen_file.is_file() and not offsets:
+        offsets = {"fineweb_edu": 15000, "clean_code": 2500, "code_qa": 800, "tinystories": 0, "qa": 0}
+
     if args.include_fineweb > 0:
-        fw_lines, meta = fetch_fineweb_edu_optional(args.include_fineweb)
+        fw_lines, meta, new_off = fetch_fineweb_edu_optional(args.include_fineweb, offset=offsets.get("fineweb_edu", 0))
+        offsets["fineweb_edu"] = new_off
         all_lines.extend(fw_lines)
         source_meta["fineweb_edu"] = meta
-        print(f"[fineweb_edu] {len(fw_lines)} chunks", flush=True)
+        print(f"[fineweb_edu] {len(fw_lines)} chunks (offset {meta.get('offset_start', 0)} -> {new_off})", flush=True)
 
     if args.include_tinystories > 0:
-        ts_lines, meta = fetch_tinystories_optional(args.include_tinystories)
+        ts_lines, meta, new_off = fetch_tinystories_optional(args.include_tinystories, offset=offsets.get("tinystories", 0))
+        offsets["tinystories"] = new_off
         all_lines.extend(ts_lines)
         source_meta["tinystories"] = meta
-        print(f"[tinystories] {len(ts_lines)} chunks", flush=True)
+        print(f"[tinystories] {len(ts_lines)} chunks (offset {meta.get('offset_start', 0)} -> {new_off})", flush=True)
 
     if args.include_code > 0:
-        code_lines, meta = fetch_clean_code_optional(args.include_code)
+        code_lines, meta, new_off = fetch_clean_code_optional(args.include_code, offset=offsets.get("clean_code", 0))
+        offsets["clean_code"] = new_off
         all_lines.extend(code_lines)
         source_meta["clean_code"] = meta
-        print(f"[clean_code] {len(code_lines)} chunks", flush=True)
+        print(f"[clean_code] {len(code_lines)} chunks (offset {meta.get('offset_start', 0)} -> {new_off})", flush=True)
 
     if args.include_code_qa > 0:
-        cqa_lines, meta = fetch_code_qa_optional(args.include_code_qa)
+        cqa_lines, meta, new_off = fetch_code_qa_optional(args.include_code_qa, offset=offsets.get("code_qa", 0))
+        offsets["code_qa"] = new_off
         all_lines.extend(cqa_lines)
         source_meta["code_qa"] = meta
-        print(f"[code_qa] {len(cqa_lines)} chunks", flush=True)
+        print(f"[code_qa] {len(cqa_lines)} chunks (offset {meta.get('offset_start', 0)} -> {new_off})", flush=True)
 
     if args.include_qa > 0:
-        qa_lines, meta = fetch_qa_optional(args.include_qa)
+        qa_lines, meta, new_off = fetch_qa_optional(args.include_qa, offset=offsets.get("qa", 0))
+        offsets["qa"] = new_off
         all_lines.extend(qa_lines)
         source_meta["qa"] = meta
-        print(f"[qa] {len(qa_lines)} chunks", flush=True)
+        print(f"[qa] {len(qa_lines)} chunks (offset {meta.get('offset_start', 0)} -> {new_off})", flush=True)
+
+    _save_offsets(args.output / "stream_offsets.json", offsets)
 
     # Deduplicate cleanly.
     seen = set()
@@ -673,10 +725,11 @@ def main(argv=None):
                    help="Comma-separated list: simple_wiki,wikipedia,rust,go,python,js,typescript,git")
     p.add_argument("--wiki-articles", type=int, default=120, help="Number of random Wikipedia articles to fetch in addition to curated CS/science topics")
     p.add_argument("--max-chunks-per-source", type=int, default=2000)
-    p.add_argument("--max-train-lines", type=int, default=60000)
+    p.add_argument("--max-train-lines", type=int, default=100000)
     p.add_argument("--validation-count", type=int, default=400)
     p.add_argument("--reuse-validation", type=Path, help="Existing frozen validation.txt to keep loss comparable across runs")
     p.add_argument("--seen-file", type=Path, help="Prior seen_hashes.txt to prioritize unseen chunks across nights")
+    p.add_argument("--offsets-file", type=Path, help="Prior stream_offsets.json so HF streams resume where last night left off")
     p.add_argument("--include-fineweb", type=int, default=0, help="Optional number of FineWeb-Edu chunks to mix in")
     p.add_argument("--include-code", type=int, default=0, help="Optional number of clean Python code chunks (codeparrot-clean)")
     p.add_argument("--include-code-qa", type=int, default=0, help="Optional number of multi-language coding Q&A pairs (Magicoder-OSS-Instruct-75K)")

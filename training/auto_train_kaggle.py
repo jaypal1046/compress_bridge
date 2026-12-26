@@ -156,7 +156,7 @@ def sync_checkpoint_dataset(output: Path):
         stage.mkdir()
         for name in present:
             shutil.copyfile(output / name, stage / name)
-        for extra in ("last_weights.bin", "run_summary.json", "dataset_manifest.json", "curriculum_state.json", "seen_hashes.txt", "source_revision.txt"):
+        for extra in ("last_weights.bin", "run_summary.json", "dataset_manifest.json", "curriculum_state.json", "seen_hashes.txt", "stream_offsets.json", "source_revision.txt"):
             if (output / extra).is_file():
                 shutil.copyfile(output / extra, stage / extra)
         meta = {
@@ -217,9 +217,10 @@ def main():
         prior_val = find_prior_file("validation.txt")
         prior_loop = find_prior_file("curriculum_state.json")
         prior_seen = find_prior_file("seen_hashes.txt")
+        prior_offsets = find_prior_file("stream_offsets.json")
         if prior_ckpt and not prior_tok:
             raise RuntimeError("Found last.pt without tokenizer.bin — refusing to train with mismatched token IDs.")
-        print(f"Prior state: ckpt={prior_ckpt}, tokenizer={prior_tok}, val={prior_val}, loop={prior_loop}, seen={prior_seen}", flush=True)
+        print(f"Prior state: ckpt={prior_ckpt}, tokenizer={prior_tok}, val={prior_val}, loop={prior_loop}, seen={prior_seen}, offsets={prior_offsets}", flush=True)
 
         # Pre-tick microtask: choose active event stage from the curriculum queue.
         loop_state = learning_loop.load_state(prior_loop)
@@ -297,11 +298,15 @@ def main():
             fetch_cmd.extend(["--reuse-validation", prior_val])
         if prior_seen:
             fetch_cmd.extend(["--seen-file", prior_seen])
-        run(*fetch_cmd, timeout=600)
+        if prior_offsets:
+            fetch_cmd.extend(["--offsets-file", prior_offsets])
+        run(*fetch_cmd, timeout=900)
         shutil.copyfile(data / "dataset_manifest.json", output / "dataset_manifest.json")
         shutil.copyfile(data / "validation.txt", output / "validation.txt")
         if (data / "seen_hashes.txt").is_file():
             shutil.copyfile(data / "seen_hashes.txt", output / "seen_hashes.txt")
+        if (data / "stream_offsets.json").is_file():
+            shutil.copyfile(data / "stream_offsets.json", output / "stream_offsets.json")
 
         # 2. Build C++ prepare_training binary (if needed), tokenize, and DELETE raw text immediately.
         prep_bin = work_root / "prepare_training"
