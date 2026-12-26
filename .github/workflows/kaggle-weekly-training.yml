@@ -59,19 +59,15 @@ jobs:
           EXTRA=""
           if [ "${{ github.event.inputs.fire_and_forget }}" = "true" ]; then EXTRA="$EXTRA --fire-and-forget"; fi
           if [ "${{ github.event.inputs.smoke }}" = "true" ]; then EXTRA="$EXTRA --smoke"; fi
+          ACCEL="NvidiaTeslaT4"
           for ATTEMPT in 1 2; do
-            if [ "$ATTEMPT" -eq 1 ]; then
-              ACCEL="NvidiaTeslaT4"
-            else
-              ACCEL="NvidiaTeslaP100"
-            fi
             echo "=== Attempt ${ATTEMPT}/2 (${ACCEL}): launching Kaggle GPU run for ${MAX_SECONDS}s ==="
             if python training/launch_kaggle_training.py --max-seconds "$MAX_SECONDS" --accelerator "$ACCEL" $EXTRA; then
               echo "Session succeeded on attempt ${ATTEMPT} (${ACCEL})."
               exit 0
             fi
             if [ "$ATTEMPT" -eq 1 ]; then
-              echo "Attempt 1 (${ACCEL}) failed — waiting 120s before falling back to NvidiaTeslaP100..."
+              echo "Attempt 1 (${ACCEL}) failed — waiting 120s before retrying on ${ACCEL}..."
               sleep 120
             fi
           done

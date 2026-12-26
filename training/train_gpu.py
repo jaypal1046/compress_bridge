@@ -1,5 +1,6 @@
 """GPU trainer for the verified Compress Bridge v3 architecture; no pretrained model."""
 import argparse
+import contextlib
 import hashlib
 import json
 import math
@@ -458,11 +459,12 @@ def write_status_report(output, summary):
     delta_str = ""
     if isinstance(summary.get("loss_delta_from_start"), (int, float)):
         delta_str = f" (`{summary['loss_delta_from_start']:+.4f}` vs start)"
+    world_label = f" x {summary['world_size']}" if summary.get("world_size", 1) > 1 else ""
     lines = [
         "# Compress Bridge v3 — Auto Training Status",
         "",
         f"- **Updated (UTC):** `{summary['updated_utc']}`",
-        f"- **Device:** `{summary['device']}` ({summary.get('gpu_name', 'CPU')})",
+        f"- **Device:** `{summary['device']}` ({summary.get('gpu_name', 'CPU')}{world_label})",
         f"- **Total Steps:** `{summary['step']:,}` (`+{summary['session_steps']:,}` this session)",
         f"- **Total Training Time:** `{summary['total_train_seconds'] / 3600:.2f} hr` (`{summary['session_seconds'] / 60:.1f} min` this session)",
         f"- **Tokens Seen (total est.):** `{summary['total_tokens_seen']:,}`",
@@ -704,6 +706,8 @@ def training(args):
             "updated_utc": now_utc,
             "device": str(device),
             "gpu_name": gpu_name,
+            "world_size": world_size,
+            "batch_size": args.batch_size,
             "amp": use_amp,
             "grad_accum": args.grad_accum,
             "current_lr": current_lr,
@@ -770,29 +774,31 @@ def training(args):
         opt.zero_grad(set_to_none=True)
         accum_loss = 0.0
         did_backward = False
-        for _ in range(args.grad_accum):
-            if train_mask is not None:
-                for _retry in range(8):
-                    x, y, m = batch_with_mask(train, train_mask, config[-1], args.batch_size, rng, device)
-                    if m.any():
-                        break
-                if not m.any():
-                    if ddp:
-                        with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
-                            loss = model(x).sum() * 0.0
+        for micro in range(args.grad_accum):
+            sync_ctx = model.no_sync() if (ddp and micro < args.grad_accum - 1) else contextlib.nullcontext()
+            with sync_ctx:
+                if train_mask is not None:
+                    for _retry in range(8):
+                        x, y, m = batch_with_mask(train, train_mask, config[-1], args.batch_size, rng, device)
+                        if m.any():
+                            break
+                    if not m.any():
+                        if ddp:
+                            with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
+                                loss = model(x).sum() * 0.0
+                        else:
+                            continue
                     else:
-                        continue
+                        targets = y.masked_fill(~m, -100)
+                        with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
+                            loss = F.cross_entropy(model(x).reshape(-1, v), targets.reshape(-1), ignore_index=-100)
                 else:
-                    targets = y.masked_fill(~m, -100)
+                    x, y = batch(train, config[-1], args.batch_size, rng, device)
                     with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
-                        loss = F.cross_entropy(model(x).reshape(-1, v), targets.reshape(-1), ignore_index=-100)
-            else:
-                x, y = batch(train, config[-1], args.batch_size, rng, device)
-                with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
-                    loss = F.cross_entropy(model(x).reshape(-1, v), y.reshape(-1))
-            if not torch.isfinite(loss):
-                raise RuntimeError("Non-finite training loss")
-            scaler.scale(loss / args.grad_accum).backward()
+                        loss = F.cross_entropy(model(x).reshape(-1, v), y.reshape(-1))
+                if not torch.isfinite(loss):
+                    raise RuntimeError("Non-finite training loss")
+                scaler.scale(loss / args.grad_accum).backward()
             did_backward = True
             accum_loss += float(loss.item())
             session_tokens += x.numel() * world_size

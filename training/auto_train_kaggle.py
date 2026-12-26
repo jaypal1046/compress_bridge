@@ -330,20 +330,28 @@ def main():
             names = [torch.cuda.get_device_name(i) for i in range(gpu_count)]
             print(f"GPUs detected ({gpu_count}): {', '.join(names)}", flush=True)
         elif not SMOKE:
-            raise RuntimeError("No GPU attached! Enable GPU accelerator (T4 x2 or P100) in Kaggle Notebook settings.")
+            raise RuntimeError("No GPU attached! Enable GPU accelerator (T4 x2) in Kaggle Notebook settings.")
 
         use_ddp = (gpu_count >= 2) and (not SMOKE)
+        target_eff_batch = run_batch * 4  # keep effective batch=64 when run_batch=16
         if use_ddp:
-            # torchrun launches 1 process per GPU; keep effective batch=64 (16 x 2 x 2 = 64).
+            # torchrun launches 1 process per GPU; use larger per-GPU batch with grad_accum=1 on T4 x2
+            # to saturate Tensor Cores and avoid extra NCCL all-reduces per optimizer step.
+            train_batch = min(64, max(run_batch, target_eff_batch // gpu_count))
+            grad_accum = str(max(1, target_eff_batch // (train_batch * gpu_count)))
             train_cmd = [
                 "torchrun", "--standalone", f"--nproc_per_node={gpu_count}",
                 repo / "training/train_gpu.py",
             ]
-            grad_accum = "2"
-            print(f"[ddp] Launching multi-GPU training across {gpu_count} GPUs (~1.8x throughput)!", flush=True)
-        else:
+            print(f"[ddp] Launching multi-GPU training across {gpu_count} GPUs (batch={train_batch}x{grad_accum}x{gpu_count}, eff={train_batch * int(grad_accum) * gpu_count})!", flush=True)
+        elif device == "cuda" and not SMOKE:
+            train_batch = min(32, max(run_batch, run_batch * 2))
+            grad_accum = str(max(1, target_eff_batch // train_batch))
             train_cmd = [sys.executable, repo / "training/train_gpu.py"]
+        else:
+            train_batch = run_batch
             grad_accum = "4"
+            train_cmd = [sys.executable, repo / "training/train_gpu.py"]
 
         train_cmd.extend([
             "--data", tokens,
@@ -351,7 +359,7 @@ def main():
             "--device", device,
             "--arch", MODEL_ARCH,
             "--steps", "20" if SMOKE else "10000000",
-            "--batch-size", str(run_batch),
+            "--batch-size", str(train_batch),
             "--eval-interval", "10" if SMOKE else "500",
             "--lr", run_lr,
             "--max-seconds", "120" if SMOKE else str(MAX_SECONDS),
