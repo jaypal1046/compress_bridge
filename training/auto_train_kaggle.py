@@ -19,6 +19,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 REPO_SLUG = os.environ.get("CB_REPO", "jaypal1046/compress_bridge")
@@ -281,48 +282,8 @@ def main():
             safe_remove(seed_data, "seed raw data")
             safe_remove(seed_tokens, "seed token cache")
 
-        # 1. Fetch fresh internet training corpus for this nightly event stage.
-        fetch_cmd = [
-            sys.executable, repo / "training/fetch_internet_corpus.py",
-            "--output", data,
-            "--sources", run_sources,
-            "--wiki-articles", str(run_wiki),
-            "--max-chunks-per-source", str(run_chunks),
-            "--include-fineweb", str(run_fineweb),
-            "--include-code", str(run_code),
-            "--include-code-qa", str(run_code_qa),
-            "--include-tinystories", str(run_tinystories),
-            "--include-qa", str(run_qa),
-        ]
-        if prior_val:
-            fetch_cmd.extend(["--reuse-validation", prior_val])
-        if prior_seen:
-            fetch_cmd.extend(["--seen-file", prior_seen])
-        if prior_offsets:
-            fetch_cmd.extend(["--offsets-file", prior_offsets])
-        run(*fetch_cmd, timeout=900)
-        shutil.copyfile(data / "dataset_manifest.json", output / "dataset_manifest.json")
-        shutil.copyfile(data / "validation.txt", output / "validation.txt")
-        if (data / "seen_hashes.txt").is_file():
-            shutil.copyfile(data / "seen_hashes.txt", output / "seen_hashes.txt")
-        if (data / "stream_offsets.json").is_file():
-            shutil.copyfile(data / "stream_offsets.json", output / "stream_offsets.json")
-
-        # 2. Build C++ prepare_training binary (if needed), tokenize, and DELETE raw text immediately.
-        prep_bin = work_root / "prepare_training"
-        if not prep_bin.is_file():
-            run("g++", "-O3", "-std=c++17", "-I", repo / "include",
-                repo / "training/prepare_training.cpp", repo / "src/bpe_tokenizer.cpp",
-                "-o", prep_bin)
-        prep_cmd = [prep_bin]
-        if prior_tok:
-            prep_cmd.extend(["--load-tokenizer", prior_tok])
-        prep_cmd.extend([data / "train.txt", tokens, "64" if SMOKE else str(MERGES), data / "validation.txt", "1000"])
-        run(*prep_cmd, timeout=600)
-        safe_remove(data, "raw training text")
-        safe_remove(prep_bin, "prepare_training binary")
-
-        # 3. Train on GPU — automatically use ALL attached GPUs (T4 x2 DDP = ~1.8x faster!).
+        # 1-3. Multi-round fetch -> tokenize -> train loop so T4 x2 DDP fills the full MAX_SECONDS budget
+        # (each ~29M-token chunk runs <=3 epochs in ~13 min, then is deleted and replaced with fresh streamed data).
         import torch
         gpu_count = torch.cuda.device_count() if torch.cuda.is_available() else 0
         device = "cuda" if gpu_count >= 1 else "cpu"
@@ -339,7 +300,7 @@ def main():
             # to saturate Tensor Cores and avoid extra NCCL all-reduces per optimizer step.
             train_batch = min(64, max(run_batch, target_eff_batch // gpu_count))
             grad_accum = str(max(1, target_eff_batch // (train_batch * gpu_count)))
-            train_cmd = [
+            base_train_cmd = [
                 "torchrun", "--standalone", f"--nproc_per_node={gpu_count}",
                 repo / "training/train_gpu.py",
             ]
@@ -347,38 +308,122 @@ def main():
         elif device == "cuda" and not SMOKE:
             train_batch = min(32, max(run_batch, run_batch * 2))
             grad_accum = str(max(1, target_eff_batch // train_batch))
-            train_cmd = [sys.executable, repo / "training/train_gpu.py"]
+            base_train_cmd = [sys.executable, repo / "training/train_gpu.py"]
         else:
             train_batch = run_batch
             grad_accum = "4"
-            train_cmd = [sys.executable, repo / "training/train_gpu.py"]
+            base_train_cmd = [sys.executable, repo / "training/train_gpu.py"]
 
-        train_cmd.extend([
-            "--data", tokens,
-            "--output", output,
-            "--device", device,
-            "--arch", MODEL_ARCH,
-            "--steps", "20" if SMOKE else "10000000",
-            "--batch-size", str(train_batch),
-            "--eval-interval", "10" if SMOKE else "500",
-            "--lr", run_lr,
-            "--max-seconds", "120" if SMOKE else str(MAX_SECONDS),
-            "--save-every-seconds", "600",
-        ])
-        if SMOKE:
-            train_cmd.append("--tiny")
-        else:
-            train_cmd.extend(["--size", MODEL_SIZE])
-            if device == "cuda":
-                train_cmd.extend(["--amp", "--grad-accum", grad_accum, "--warmup-steps", "500", "--lr-decay-steps", "200000", "--max-epochs", "3", "--patience", "6"])
-        if prior_ckpt:
-            train_cmd.extend(["--resume", prior_ckpt])
-            if do_rollback:
-                train_cmd.append("--restore-best")
-        if (run_qa > 0 or run_code_qa > 0) and stage.get("id") == "stage4_qa_tuning":
-            train_cmd.append("--sft-mode")
-        run(*train_cmd)
-        safe_remove(tokens, "tokenized training files")
+        has_hf_stream = any(v > 0 for v in (run_fineweb, run_code, run_code_qa, run_tinystories, run_qa))
+        prep_bin = work_root / "prepare_training"
+        session_start = time.monotonic()
+        round_idx = 0
+        total_rounds_done = 0
+
+        while True:
+            round_idx += 1
+            remaining = 120 if SMOKE else int(MAX_SECONDS - (time.monotonic() - session_start))
+            if round_idx > 1 and remaining < 300:
+                print(f"[loop] Only {remaining}s remaining (<300s buffer); wrapping up cleanly after {total_rounds_done} round(s).", flush=True)
+                break
+            round_sources = run_sources if (round_idx == 1 or not has_hf_stream) else ""
+            round_wiki = run_wiki if round_sources else 0
+            round_chunks = run_chunks if round_sources else 0
+            print(f"\n=== Round {round_idx}: {remaining // 60}m left in {MAX_SECONDS // 60}m budget (sources={round_sources or 'hf-stream-only'}) ===", flush=True)
+
+            try:
+                safe_remove(data)
+                safe_remove(tokens)
+                fetch_cmd = [
+                    sys.executable, repo / "training/fetch_internet_corpus.py",
+                    "--output", data,
+                    "--sources", round_sources,
+                    "--wiki-articles", str(round_wiki),
+                    "--max-chunks-per-source", str(round_chunks),
+                    "--include-fineweb", str(run_fineweb),
+                    "--include-code", str(run_code),
+                    "--include-code-qa", str(run_code_qa),
+                    "--include-tinystories", str(run_tinystories),
+                    "--include-qa", str(run_qa),
+                ]
+                if prior_val:
+                    fetch_cmd.extend(["--reuse-validation", prior_val])
+                if prior_seen:
+                    fetch_cmd.extend(["--seen-file", prior_seen])
+                if prior_offsets:
+                    fetch_cmd.extend(["--offsets-file", prior_offsets])
+                run(*fetch_cmd, timeout=900)
+                shutil.copyfile(data / "dataset_manifest.json", output / "dataset_manifest.json")
+                shutil.copyfile(data / "validation.txt", output / "validation.txt")
+                if (data / "seen_hashes.txt").is_file():
+                    shutil.copyfile(data / "seen_hashes.txt", output / "seen_hashes.txt")
+                if (data / "stream_offsets.json").is_file():
+                    shutil.copyfile(data / "stream_offsets.json", output / "stream_offsets.json")
+
+                if not prep_bin.is_file():
+                    run("g++", "-O3", "-std=c++17", "-I", repo / "include",
+                        repo / "training/prepare_training.cpp", repo / "src/bpe_tokenizer.cpp",
+                        "-o", prep_bin)
+                prep_cmd = [prep_bin]
+                if prior_tok:
+                    prep_cmd.extend(["--load-tokenizer", prior_tok])
+                prep_cmd.extend([data / "train.txt", tokens, "64" if SMOKE else str(MERGES), data / "validation.txt", "1000"])
+                run(*prep_cmd, timeout=600)
+                safe_remove(data, "raw training text")
+
+                train_remaining = 120 if SMOKE else max(60, int(MAX_SECONDS - (time.monotonic() - session_start)))
+                train_cmd = list(base_train_cmd)
+                train_cmd.extend([
+                    "--data", tokens,
+                    "--output", output,
+                    "--device", device,
+                    "--arch", MODEL_ARCH,
+                    "--steps", "20" if SMOKE else "10000000",
+                    "--batch-size", str(train_batch),
+                    "--eval-interval", "10" if SMOKE else "500",
+                    "--lr", run_lr,
+                    "--max-seconds", str(train_remaining),
+                    "--save-every-seconds", "600",
+                ])
+                if SMOKE:
+                    train_cmd.append("--tiny")
+                else:
+                    train_cmd.extend(["--size", MODEL_SIZE])
+                    if device == "cuda":
+                        train_cmd.extend(["--amp", "--grad-accum", grad_accum, "--warmup-steps", "500", "--lr-decay-steps", "200000", "--max-epochs", "3", "--patience", "6"])
+                if prior_ckpt:
+                    train_cmd.extend(["--resume", prior_ckpt])
+                    if round_idx == 1 and do_rollback:
+                        train_cmd.append("--restore-best")
+                if (run_qa > 0 or run_code_qa > 0) and stage.get("id") == "stage4_qa_tuning":
+                    train_cmd.append("--sft-mode")
+                run(*train_cmd)
+                safe_remove(tokens, "tokenized training files")
+                total_rounds_done += 1
+
+                # Advance resume pointers so the next round streams fresh data from the latest checkpoint.
+                if (output / "last.pt").is_file():
+                    prior_ckpt = output / "last.pt"
+                if (output / "tokenizer.bin").is_file():
+                    prior_tok = output / "tokenizer.bin"
+                if (output / "validation.txt").is_file():
+                    prior_val = output / "validation.txt"
+                if (output / "seen_hashes.txt").is_file():
+                    prior_seen = output / "seen_hashes.txt"
+                if (output / "stream_offsets.json").is_file():
+                    prior_offsets = output / "stream_offsets.json"
+            except Exception as exc:
+                if total_rounds_done == 0:
+                    raise
+                print(f"[loop] WARNING: round {round_idx} failed ({exc}); preserving progress from {total_rounds_done} completed round(s).", flush=True)
+                break
+
+            if SMOKE or not has_hf_stream:
+                break
+
+        safe_remove(prep_bin, "prepare_training binary")
+        total_wall_seconds = time.monotonic() - session_start
+        print(f"[loop] Completed {total_rounds_done} round(s) in {total_wall_seconds / 60:.1f} min wall time.", flush=True)
 
         # Post-tick microtasks: update learning event loop state & append stage roadmap to status report.
         summary_path = output / "run_summary.json"
@@ -386,7 +431,7 @@ def main():
             summary = json.loads(summary_path.read_text(encoding="utf-8"))
             gate = learning_loop.advance_after_tick(
                 loop_state,
-                session_seconds=float(summary.get("session_seconds", 0.0)),
+                session_seconds=total_wall_seconds,
                 val_loss=summary.get("latest_val_loss"),
                 step=int(summary.get("step", 0)),
                 session_best_val=summary.get("best_val_loss"),
