@@ -10,6 +10,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -21,6 +22,7 @@ KERNEL = os.environ.get("KAGGLE_KERNEL", f"{OWNER}/compress-bridge-v3-auto-train
 CHECKPOINT = os.environ.get("CB_CHECKPOINT_DATASET", f"{OWNER}/compress-bridge-v4-checkpoints")
 REQUIRED_FILES = ("last.pt", "weights.bin", "tokenizer.bin", "validation.txt", "metrics.json", "TRAINING_STATUS.md")
 OPTIONAL_FILES = ("last_weights.bin", "run_summary.json", "dataset_manifest.json", "curriculum_state.json", "seen_hashes.txt", "stream_offsets.json", "source_revision.txt")
+QUEUE_TIMEOUT_EXIT = 2
 
 
 def cli(*args):
@@ -100,42 +102,58 @@ def main():
     parser.add_argument("--sources", default="wikipedia,rust,go,python,js,typescript,git")
     parser.add_argument("--wiki-articles", type=int, default=120)
     parser.add_argument("--accelerator", default="NvidiaTeslaT4")
+    parser.add_argument("--queue-timeout", type=int, default=5400, help="Max seconds to wait while Kaggle GPU is queued (default 5400 = 90m)")
     parser.add_argument("--fire-and-forget", action="store_true", help="Push kernel and exit immediately (requires KAGGLE_API_TOKEN inside Kaggle Secrets for dataset sync)")
     parser.add_argument("--smoke", action="store_true", help="Quick 2-minute end-to-end smoke test")
     args = parser.parse_args()
 
     max_seconds = 120 if args.smoke else max(60, min(args.max_seconds, 40800))
+    queue_timeout = max(60, args.queue_timeout)
     # Kaggle hard limit for a single session is 12 hours (43,200 seconds).
     kaggle_timeout = min(max_seconds + 1800, 43200)
 
     with tempfile.TemporaryDirectory() as temporary:
         work = Path(temporary)
-        kernel_dir = work / "kernel"
-        kernel_dir.mkdir()
-        code = build_bootstrap(max_seconds, args.batch_size, args.merges, args.sources, args.wiki_articles, args.smoke)
-        (kernel_dir / "train.py").write_text(code, encoding="utf-8")
+        already_active = False
+        if not args.smoke:
+            try:
+                existing_status = cli("kernels", "status", KERNEL).strip().lower()
+                if "queued" in existing_status or "running" in existing_status:
+                    already_active = True
+                    print(f"Existing kernel is already active ({existing_status}); skipping duplicate push.", flush=True)
+            except RuntimeError as error:
+                print(f"Pre-push status check skipped: {error}", flush=True)
 
-        has_checkpoint = False if args.smoke else dataset_exists(CHECKPOINT)
-        metadata = {
-            "id": KERNEL,
-            "title": "Compress Bridge v3 Auto Train",
-            "code_file": "train.py",
-            "language": "python",
-            "kernel_type": "script",
-            "is_private": True,
-            "enable_gpu": True,
-            "enable_internet": True,
-            "dataset_sources": [CHECKPOINT] if has_checkpoint else [],
-        }
-        (kernel_dir / "kernel-metadata.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
-        print(f"Pushing {KERNEL} (timeout={kaggle_timeout}s, resume_dataset={has_checkpoint})...", flush=True)
-        print(cli("kernels", "push", "-p", str(kernel_dir), "--accelerator", args.accelerator, "--timeout", str(kaggle_timeout)))
+        if not already_active:
+            kernel_dir = work / "kernel"
+            kernel_dir.mkdir()
+            code = build_bootstrap(max_seconds, args.batch_size, args.merges, args.sources, args.wiki_articles, args.smoke)
+            (kernel_dir / "train.py").write_text(code, encoding="utf-8")
+
+            has_checkpoint = False if args.smoke else dataset_exists(CHECKPOINT)
+            metadata = {
+                "id": KERNEL,
+                "title": "Compress Bridge v3 Auto Train",
+                "code_file": "train.py",
+                "language": "python",
+                "kernel_type": "script",
+                "is_private": True,
+                "enable_gpu": True,
+                "enable_internet": True,
+                "dataset_sources": [CHECKPOINT] if has_checkpoint else [],
+            }
+            (kernel_dir / "kernel-metadata.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
+            print(f"Pushing {KERNEL} (timeout={kaggle_timeout}s, resume_dataset={has_checkpoint})...", flush=True)
+            print(cli("kernels", "push", "-p", str(kernel_dir), "--accelerator", args.accelerator, "--timeout", str(kaggle_timeout)))
+        elif args.fire_and_forget:
+            print("Kernel already queued/running; exiting without pushing a duplicate.", flush=True)
+            return
 
         if args.fire_and_forget or args.smoke:
             print("Kernel submitted; returning immediately.", flush=True)
             return
 
-        deadline = time.monotonic() + kaggle_timeout + 1800
+        deadline = time.monotonic() + kaggle_timeout + queue_timeout
         queued_since = None
         consecutive_errors = 0
         while time.monotonic() < deadline:
@@ -157,8 +175,14 @@ def main():
             if "queued" in status:
                 if queued_since is None:
                     queued_since = time.monotonic()
-                elif time.monotonic() - queued_since > 3600:
-                    raise TimeoutError("Kaggle GPU remained queued for >60 min; aborting before Actions timeout")
+                elif time.monotonic() - queued_since > queue_timeout:
+                    print(
+                        f"Kaggle GPU remained queued for >{queue_timeout // 60} min; "
+                        f"exiting with code {QUEUE_TIMEOUT_EXIT} (kernel stays queued — do not duplicate-push).",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    sys.exit(QUEUE_TIMEOUT_EXIT)
             else:
                 queued_since = None
             time.sleep(120)

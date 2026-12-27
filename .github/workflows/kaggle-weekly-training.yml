@@ -32,8 +32,8 @@ concurrency:
 jobs:
   train:
     runs-on: ubuntu-latest
-    # Fits 4 hr training + queue/polling/sync buffer under GitHub Actions' 360-min limit.
-    timeout-minutes: 330
+    # Fits 90m queue wait + 4 hr training + sync buffer under GitHub Actions' 360-min limit.
+    timeout-minutes: 350
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -62,12 +62,18 @@ jobs:
           ACCEL="NvidiaTeslaT4"
           for ATTEMPT in 1 2; do
             echo "=== Attempt ${ATTEMPT}/2 (${ACCEL}): launching Kaggle GPU run for ${MAX_SECONDS}s ==="
-            if python training/launch_kaggle_training.py --max-seconds "$MAX_SECONDS" --accelerator "$ACCEL" $EXTRA; then
+            if python training/launch_kaggle_training.py --max-seconds "$MAX_SECONDS" --accelerator "$ACCEL" --queue-timeout 5400 $EXTRA; then
               echo "Session succeeded on attempt ${ATTEMPT} (${ACCEL})."
               exit 0
+            else
+              RC=$?
+            fi
+            if [ "$RC" -eq 2 ]; then
+              echo "Kaggle GPU remained queued past 90m timeout (kernel is still queued on Kaggle). Skipping retry to avoid a duplicate run." >&2
+              exit 2
             fi
             if [ "$ATTEMPT" -eq 1 ]; then
-              echo "Attempt 1 (${ACCEL}) failed — waiting 120s before retrying on ${ACCEL}..."
+              echo "Attempt 1 (${ACCEL}) failed (exit ${RC}) — waiting 120s before retrying on ${ACCEL}..."
               sleep 120
             fi
           done
