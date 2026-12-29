@@ -41,6 +41,7 @@ TINYSTORIES = int(os.environ.get("CB_INCLUDE_TINYSTORIES", "0"))
 USE_CURRICULUM = os.environ.get("CB_USE_CURRICULUM", "1") == "1"
 PUSH_RESULTS = os.environ.get("CB_PUSH_RESULTS", "1") == "1"
 SYNC_DATASET = os.environ.get("CB_SYNC_DATASET", "1") == "1"
+RESTORE_BEST = os.environ.get("CB_RESTORE_BEST", "0") == "1"
 SMOKE = os.environ.get("CB_SMOKE", "0") == "1"
 
 
@@ -133,6 +134,47 @@ def push_results_to_github(output: Path, gh_token: str, commit_sha: str):
         print(f"Pushed results to GitHub branch '{RESULTS_BRANCH}'", flush=True)
 
 
+def verify_checkpoint_before_upload(output: Path) -> tuple[bool, str]:
+    """Pre-upload safety check: ensure checkpoint bundle is complete and uncorrupted."""
+    import struct
+    required = ["last.pt", "weights.bin", "tokenizer.bin", "validation.txt", "metrics.json", "TRAINING_STATUS.md"]
+    for name in required:
+        p = output / name
+        if not p.is_file() or p.stat().st_size == 0:
+            return False, f"missing or empty required file: {name}"
+
+    if not SMOKE and (output / "last.pt").stat().st_size < 1_000_000:
+        return False, f"last.pt looks truncated ({(output / 'last.pt').stat().st_size:,} bytes)"
+
+    # Verify binary headers for weights.bin (-3/-4) and tokenizer.bin (-2).
+    with (output / "weights.bin").open("rb") as f:
+        hdr = f.read(28)
+    if len(hdr) != 28 or struct.unpack("<i", hdr[:4])[0] not in (-3, -4):
+        return False, "weights.bin has invalid or truncated header"
+    with (output / "tokenizer.bin").open("rb") as f:
+        thdr = f.read(4)
+    if len(thdr) != 4 or struct.unpack("<i", thdr)[0] != -2:
+        return False, "tokenizer.bin has invalid or truncated header"
+
+    # Verify JSON metadata files parse cleanly.
+    for jname in ("metrics.json", "run_summary.json", "curriculum_state.json", "dataset_manifest.json", "stream_offsets.json"):
+        jp = output / jname
+        if jp.is_file():
+            try:
+                json.loads(jp.read_text(encoding="utf-8"))
+            except Exception as exc:
+                return False, f"invalid JSON in {jname}: {exc}"
+
+    total_files = sum(1 for f in output.iterdir() if f.is_file() and f.name != "dataset-metadata.json")
+    total_mb = sum(f.stat().st_size for f in output.iterdir() if f.is_file() and f.name != "dataset-metadata.json") / (1024 * 1024)
+    step_info = ""
+    summary_p = output / "run_summary.json"
+    if summary_p.is_file():
+        s = json.loads(summary_p.read_text(encoding="utf-8"))
+        step_info = f" | step={s.get('step')}, val={s.get('latest_val_loss')}, best={s.get('best_val_loss')}"
+    return True, f"{total_files} files, {total_mb:.2f} MB{step_info}"
+
+
 def sync_checkpoint_dataset(output: Path):
     """If Kaggle credentials are stored in Kaggle Secrets, version the private checkpoint dataset."""
     kaggle_token = get_secret("KAGGLE_API_TOKEN")
@@ -141,6 +183,11 @@ def sync_checkpoint_dataset(output: Path):
     if not (kaggle_token or (kaggle_user and kaggle_key)):
         print("No Kaggle API secret attached; skipping self-upload of checkpoint dataset.", flush=True)
         return
+    ok, msg = verify_checkpoint_before_upload(output)
+    if not ok:
+        print(f"[pre-upload check] FAILED — skipping Kaggle dataset upload: {msg}", flush=True)
+        return
+    print(f"[pre-upload check] PASSED ({msg})", flush=True)
     env = os.environ.copy()
     if kaggle_token:
         env["KAGGLE_API_TOKEN"] = kaggle_token
@@ -149,9 +196,6 @@ def sync_checkpoint_dataset(output: Path):
         env["KAGGLE_KEY"] = kaggle_key
     required = ["last.pt", "weights.bin", "tokenizer.bin", "validation.txt", "metrics.json", "TRAINING_STATUS.md"]
     present = [f for f in required if (output / f).is_file()]
-    if "last.pt" not in present or "tokenizer.bin" not in present:
-        print("Missing core checkpoint files; skipping dataset sync.", flush=True)
-        return
     with tempfile.TemporaryDirectory() as tmp:
         stage = Path(tmp) / "ckpt"
         stage.mkdir()
@@ -226,7 +270,7 @@ def main():
         # Pre-tick microtask: choose active event stage from the curriculum queue.
         loop_state = learning_loop.load_state(prior_loop)
         stage = learning_loop.current_stage(loop_state)
-        do_rollback = bool(loop_state.get("rollback_next", False))
+        do_rollback = bool(loop_state.get("rollback_next", False)) or RESTORE_BEST
         lr_scale = float(loop_state.get("lr_scale", 1.0))
         if USE_CURRICULUM and not SMOKE:
             run_sources = stage["sources"]

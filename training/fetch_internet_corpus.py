@@ -322,7 +322,7 @@ def _load_offsets(path):
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
             if isinstance(data, dict):
-                return {k: int(v) for k, v in data.items()}
+                return data
         except Exception:
             pass
     return {}
@@ -333,31 +333,70 @@ def _save_offsets(path, offsets):
     path.write_text(json.dumps(offsets, indent=2) + "\n", encoding="utf-8")
 
 
-def _safe_skip_iter(ds, offset):
-    if offset > 0:
+def _open_stream(ds, cursor):
+    """Resume a HuggingFace IterableDataset from a saved state_dict (preferred) or integer offset."""
+    if isinstance(cursor, dict) and cursor and hasattr(ds, "load_state_dict"):
         try:
-            return iter(ds.skip(offset)), offset
+            ds.load_state_dict(cursor)
+            return ds, iter(ds), 0, "state_dict"
+        except Exception as exc:
+            print(f"[stream] load_state_dict failed ({exc}); falling back to offset 0.", flush=True)
+            return ds, iter(ds), 0, "fallback_0"
+    offset = int(cursor) if isinstance(cursor, (int, float)) else 0
+    if offset > 0:
+        import itertools
+        try:
+            # Skip deterministically with islice when no state_dict is stored yet
+            # (avoids datasets' streaming .skip() bug observed in Run #13 returning rows from 0).
+            it = iter(ds)
+            if offset <= 200_000:
+                return ds, itertools.islice(it, offset, None), offset, "islice"
+            return ds, iter(ds.skip(offset)), offset, "skip"
         except Exception as exc:
             print(f"[stream] skip({offset}) fallback to 0: {exc}", flush=True)
-    return iter(ds), 0
+    return ds, iter(ds), 0, "start"
 
 
-def fetch_tinystories_optional(count, offset=0):
+def _save_stream_cursor(ds, used_offset, rows_read, had_lines):
+    if not had_lines:
+        return 0
+    if hasattr(ds, "state_dict"):
+        try:
+            st = ds.state_dict()
+            if isinstance(st, dict) and st:
+                return st
+        except Exception:
+            pass
+    return used_offset + rows_read
+
+
+def _cursor_label(cursor):
+    if isinstance(cursor, dict):
+        return f"state_dict({len(cursor)} keys)"
+    return str(cursor)
+
+
+def fetch_tinystories_optional(count, offset=0, seen_hashes=None):
     try:
         from datasets import load_dataset
     except ImportError:
         print("[tinystories] 'datasets' package not installed; skipping.", flush=True)
         return [], {"source": "roneneldan/TinyStories", "skipped": True, "chunks": 0}, offset
     ds = load_dataset("roneneldan/TinyStories", split="train", streaming=True)
-    it, used_offset = _safe_skip_iter(ds, offset)
+    ds, it, used_offset, mode = _open_stream(ds, offset)
     lines = []
     rows_read = 0
+    skipped_seen = 0
     try:
         for row in it:
             rows_read += 1
             text = " ".join(row["text"].split())
             if len(text) >= 60:
-                lines.append(text[:2400])
+                chunk = text[:2400]
+                if seen_hashes and short_hash(chunk) in seen_hashes:
+                    skipped_seen += 1
+                    continue
+                lines.append(chunk)
                 if len(lines) >= count:
                     break
     finally:
@@ -367,13 +406,22 @@ def fetch_tinystories_optional(count, offset=0):
                 it.close()
             except Exception:
                 pass
+        new_cursor = _save_stream_cursor(ds, used_offset, rows_read, bool(lines))
         del it, ds
         gc.collect()
-    new_offset = (used_offset + rows_read) if lines else 0
-    return lines, {"source": "roneneldan/TinyStories", "license": "CDLA-Sharing-1.0", "chunks": len(lines), "offset_start": used_offset, "offset_end": new_offset}, new_offset
+    return lines, {
+        "source": "roneneldan/TinyStories",
+        "license": "CDLA-Sharing-1.0",
+        "chunks": len(lines),
+        "rows_read": rows_read,
+        "skipped_seen": skipped_seen,
+        "mode": mode,
+        "cursor_start": _cursor_label(offset),
+        "cursor_end": _cursor_label(new_cursor),
+    }, new_cursor
 
 
-def fetch_fineweb_edu_optional(count, offset=0):
+def fetch_fineweb_edu_optional(count, offset=0, seen_hashes=None):
     """Fetch clean educational English prose from HuggingFaceFW/fineweb-edu (sample-10BT)."""
     try:
         from datasets import load_dataset
@@ -385,9 +433,10 @@ def fetch_fineweb_edu_optional(count, offset=0):
     except Exception as exc:
         print(f"[fineweb_edu] failed to load dataset: {exc}", flush=True)
         return [], {"source": "HuggingFaceFW/fineweb-edu", "error": str(exc), "chunks": 0}, offset
-    it, used_offset = _safe_skip_iter(ds, offset)
+    ds, it, used_offset, mode = _open_stream(ds, offset)
     lines = []
     rows_read = 0
+    skipped_seen = 0
     try:
         for row in it:
             rows_read += 1
@@ -395,7 +444,13 @@ def fetch_fineweb_edu_optional(count, offset=0):
             if len(text) < 120:
                 continue
             for chunk in chunk_to_lines(text, max_chars=2400, min_chars=120):
-                lines.append(chunk)
+                clean = " ".join(chunk.split())
+                if len(clean) < 60:
+                    continue
+                if seen_hashes and short_hash(clean) in seen_hashes:
+                    skipped_seen += 1
+                    continue
+                lines.append(clean)
                 if len(lines) >= count:
                     break
             if len(lines) >= count:
@@ -406,10 +461,19 @@ def fetch_fineweb_edu_optional(count, offset=0):
                 it.close()
             except Exception:
                 pass
+        new_cursor = _save_stream_cursor(ds, used_offset, rows_read, bool(lines))
         del it, ds
         gc.collect()
-    new_offset = (used_offset + rows_read) if lines else 0
-    return lines, {"source": "HuggingFaceFW/fineweb-edu (sample-10BT)", "license": "ODC-By-1.0", "chunks": len(lines), "offset_start": used_offset, "offset_end": new_offset}, new_offset
+    return lines, {
+        "source": "HuggingFaceFW/fineweb-edu (sample-10BT)",
+        "license": "ODC-By-1.0",
+        "chunks": len(lines),
+        "rows_read": rows_read,
+        "skipped_seen": skipped_seen,
+        "mode": mode,
+        "cursor_start": _cursor_label(offset),
+        "cursor_end": _cursor_label(new_cursor),
+    }, new_cursor
 
 
 def _strip_license_header(code):
@@ -424,7 +488,7 @@ def _strip_license_header(code):
     return "\n".join(lines[start:]).strip()
 
 
-def fetch_clean_code_optional(count, offset=0):
+def fetch_clean_code_optional(count, offset=0, seen_hashes=None):
     """Fetch clean deduplicated Python code from codeparrot/codeparrot-clean (non-gated)."""
     try:
         from datasets import load_dataset
@@ -436,9 +500,10 @@ def fetch_clean_code_optional(count, offset=0):
     except Exception as exc:
         print(f"[code] failed to load dataset: {exc}", flush=True)
         return [], {"source": "codeparrot/codeparrot-clean", "error": str(exc), "chunks": 0}, offset
-    it, used_offset = _safe_skip_iter(ds, offset)
+    ds, it, used_offset, mode = _open_stream(ds, offset)
     lines = []
     rows_read = 0
+    skipped_seen = 0
     try:
         for row in it:
             rows_read += 1
@@ -449,7 +514,11 @@ def fetch_clean_code_optional(count, offset=0):
                 continue
             single = " ".join(code.split())
             if len(single) >= 100:
-                lines.append(single[:2400])
+                chunk = single[:2400]
+                if seen_hashes and short_hash(chunk) in seen_hashes:
+                    skipped_seen += 1
+                    continue
+                lines.append(chunk)
                 if len(lines) >= count:
                     break
     finally:
@@ -458,13 +527,22 @@ def fetch_clean_code_optional(count, offset=0):
                 it.close()
             except Exception:
                 pass
+        new_cursor = _save_stream_cursor(ds, used_offset, rows_read, bool(lines))
         del it, ds
         gc.collect()
-    new_offset = (used_offset + rows_read) if lines else 0
-    return lines, {"source": "codeparrot/codeparrot-clean", "license": "Apache-2.0 / MIT mix", "chunks": len(lines), "offset_start": used_offset, "offset_end": new_offset}, new_offset
+    return lines, {
+        "source": "codeparrot/codeparrot-clean",
+        "license": "Apache-2.0 / MIT mix",
+        "chunks": len(lines),
+        "rows_read": rows_read,
+        "skipped_seen": skipped_seen,
+        "mode": mode,
+        "cursor_start": _cursor_label(offset),
+        "cursor_end": _cursor_label(new_cursor),
+    }, new_cursor
 
 
-def fetch_code_qa_optional(count, offset=0):
+def fetch_code_qa_optional(count, offset=0, seen_hashes=None):
     """Fetch clean multi-language problem -> solution pairs (Magicoder-OSS-Instruct-75K, non-gated)."""
     try:
         from datasets import load_dataset
@@ -476,9 +554,10 @@ def fetch_code_qa_optional(count, offset=0):
     except Exception as exc:
         print(f"[code_qa] failed to load dataset: {exc}", flush=True)
         return [], {"source": "ise-uiuc/Magicoder-OSS-Instruct-75K", "error": str(exc), "chunks": 0}, offset
-    it, used_offset = _safe_skip_iter(ds, offset)
+    ds, it, used_offset, mode = _open_stream(ds, offset)
     lines = []
     rows_read = 0
+    skipped_seen = 0
     try:
         for row in it:
             rows_read += 1
@@ -488,6 +567,9 @@ def fetch_code_qa_optional(count, offset=0):
                 continue
             text = f"<|user|> {prob} <|assistant|> {sol}"
             if 60 <= len(text) <= 2400:
+                if seen_hashes and short_hash(text) in seen_hashes:
+                    skipped_seen += 1
+                    continue
                 lines.append(text)
                 if len(lines) >= count:
                     break
@@ -497,13 +579,22 @@ def fetch_code_qa_optional(count, offset=0):
                 it.close()
             except Exception:
                 pass
+        new_cursor = _save_stream_cursor(ds, used_offset, rows_read, bool(lines))
         del it, ds
         gc.collect()
-    new_offset = (used_offset + rows_read) if lines else 0
-    return lines, {"source": "ise-uiuc/Magicoder-OSS-Instruct-75K", "license": "Apache-2.0", "chunks": len(lines), "offset_start": used_offset, "offset_end": new_offset}, new_offset
+    return lines, {
+        "source": "ise-uiuc/Magicoder-OSS-Instruct-75K",
+        "license": "Apache-2.0",
+        "chunks": len(lines),
+        "rows_read": rows_read,
+        "skipped_seen": skipped_seen,
+        "mode": mode,
+        "cursor_start": _cursor_label(offset),
+        "cursor_end": _cursor_label(new_cursor),
+    }, new_cursor
 
 
-def fetch_qa_optional(count, offset=0):
+def fetch_qa_optional(count, offset=0, seen_hashes=None):
     """Fetch clean text Q&A / instruction pairs (personal-use fine-tuning stage)."""
     try:
         from datasets import load_dataset
@@ -515,9 +606,10 @@ def fetch_qa_optional(count, offset=0):
     except Exception as exc:
         print(f"[qa] failed to load dataset: {exc}", flush=True)
         return [], {"source": "yahma/alpaca-cleaned", "error": str(exc), "chunks": 0}, offset
-    it, used_offset = _safe_skip_iter(ds, offset)
+    ds, it, used_offset, mode = _open_stream(ds, offset)
     lines = []
     rows_read = 0
+    skipped_seen = 0
     try:
         for row in it:
             rows_read += 1
@@ -529,6 +621,9 @@ def fetch_qa_optional(count, offset=0):
             q = f"{instr} {inp}".strip() if inp else instr
             text = f"<|user|> {q} <|assistant|> {out}"
             if 40 <= len(text) <= 2400:
+                if seen_hashes and short_hash(text) in seen_hashes:
+                    skipped_seen += 1
+                    continue
                 lines.append(text)
                 if len(lines) >= count:
                     break
@@ -538,10 +633,19 @@ def fetch_qa_optional(count, offset=0):
                 it.close()
             except Exception:
                 pass
+        new_cursor = _save_stream_cursor(ds, used_offset, rows_read, bool(lines))
         del it, ds
         gc.collect()
-    new_offset = (used_offset + rows_read) if lines else 0
-    return lines, {"source": "yahma/alpaca-cleaned", "license": "CC-BY-NC-4.0 (personal use)", "chunks": len(lines), "offset_start": used_offset, "offset_end": new_offset}, new_offset
+    return lines, {
+        "source": "yahma/alpaca-cleaned",
+        "license": "CC-BY-NC-4.0 (personal use)",
+        "chunks": len(lines),
+        "rows_read": rows_read,
+        "skipped_seen": skipped_seen,
+        "mode": mode,
+        "cursor_start": _cursor_label(offset),
+        "cursor_end": _cursor_label(new_cursor),
+    }, new_cursor
 
 
 def short_hash(line):
@@ -603,44 +707,45 @@ def build_corpus(args):
                 source_meta[name] = {"error": str(exc), "chunks": 0}
 
     offsets = _load_offsets(args.offsets_file)
+    seen_hashes = load_seen_hashes(args.seen_file)
     # Seed default offsets past Version #6/#7's first pass when upgrading from an older checkpoint without stream_offsets.json.
-    if args.seen_file and args.seen_file.is_file() and not offsets:
+    if seen_hashes and not offsets:
         offsets = {"fineweb_edu": 15000, "clean_code": 2500, "code_qa": 800, "tinystories": 0, "qa": 0}
 
     if args.include_fineweb > 0:
-        fw_lines, meta, new_off = fetch_fineweb_edu_optional(args.include_fineweb, offset=offsets.get("fineweb_edu", 0))
+        fw_lines, meta, new_off = fetch_fineweb_edu_optional(args.include_fineweb, offset=offsets.get("fineweb_edu", 0), seen_hashes=seen_hashes)
         offsets["fineweb_edu"] = new_off
         all_lines.extend(fw_lines)
         source_meta["fineweb_edu"] = meta
-        print(f"[fineweb_edu] {len(fw_lines)} chunks (offset {meta.get('offset_start', 0)} -> {new_off})", flush=True)
+        print(f"[fineweb_edu] {len(fw_lines)} fresh chunks (mode={meta.get('mode')}, skipped_seen={meta.get('skipped_seen', 0)}, cursor={meta.get('cursor_start')} -> {meta.get('cursor_end')})", flush=True)
 
     if args.include_tinystories > 0:
-        ts_lines, meta, new_off = fetch_tinystories_optional(args.include_tinystories, offset=offsets.get("tinystories", 0))
+        ts_lines, meta, new_off = fetch_tinystories_optional(args.include_tinystories, offset=offsets.get("tinystories", 0), seen_hashes=seen_hashes)
         offsets["tinystories"] = new_off
         all_lines.extend(ts_lines)
         source_meta["tinystories"] = meta
-        print(f"[tinystories] {len(ts_lines)} chunks (offset {meta.get('offset_start', 0)} -> {new_off})", flush=True)
+        print(f"[tinystories] {len(ts_lines)} fresh chunks (mode={meta.get('mode')}, skipped_seen={meta.get('skipped_seen', 0)}, cursor={meta.get('cursor_start')} -> {meta.get('cursor_end')})", flush=True)
 
     if args.include_code > 0:
-        code_lines, meta, new_off = fetch_clean_code_optional(args.include_code, offset=offsets.get("clean_code", 0))
+        code_lines, meta, new_off = fetch_clean_code_optional(args.include_code, offset=offsets.get("clean_code", 0), seen_hashes=seen_hashes)
         offsets["clean_code"] = new_off
         all_lines.extend(code_lines)
         source_meta["clean_code"] = meta
-        print(f"[clean_code] {len(code_lines)} chunks (offset {meta.get('offset_start', 0)} -> {new_off})", flush=True)
+        print(f"[clean_code] {len(code_lines)} fresh chunks (mode={meta.get('mode')}, skipped_seen={meta.get('skipped_seen', 0)}, cursor={meta.get('cursor_start')} -> {meta.get('cursor_end')})", flush=True)
 
     if args.include_code_qa > 0:
-        cqa_lines, meta, new_off = fetch_code_qa_optional(args.include_code_qa, offset=offsets.get("code_qa", 0))
+        cqa_lines, meta, new_off = fetch_code_qa_optional(args.include_code_qa, offset=offsets.get("code_qa", 0), seen_hashes=seen_hashes)
         offsets["code_qa"] = new_off
         all_lines.extend(cqa_lines)
         source_meta["code_qa"] = meta
-        print(f"[code_qa] {len(cqa_lines)} chunks (offset {meta.get('offset_start', 0)} -> {new_off})", flush=True)
+        print(f"[code_qa] {len(cqa_lines)} fresh chunks (mode={meta.get('mode')}, skipped_seen={meta.get('skipped_seen', 0)}, cursor={meta.get('cursor_start')} -> {meta.get('cursor_end')})", flush=True)
 
     if args.include_qa > 0:
-        qa_lines, meta, new_off = fetch_qa_optional(args.include_qa, offset=offsets.get("qa", 0))
+        qa_lines, meta, new_off = fetch_qa_optional(args.include_qa, offset=offsets.get("qa", 0), seen_hashes=seen_hashes)
         offsets["qa"] = new_off
         all_lines.extend(qa_lines)
         source_meta["qa"] = meta
-        print(f"[qa] {len(qa_lines)} chunks (offset {meta.get('offset_start', 0)} -> {new_off})", flush=True)
+        print(f"[qa] {len(qa_lines)} fresh chunks (mode={meta.get('mode')}, skipped_seen={meta.get('skipped_seen', 0)}, cursor={meta.get('cursor_start')} -> {meta.get('cursor_end')})", flush=True)
 
     _save_offsets(args.output / "stream_offsets.json", offsets)
 
@@ -674,9 +779,13 @@ def build_corpus(args):
         raise RuntimeError(f"Need >=10 train and >=1 val lines, got train={len(unique_lines)}, val={len(val_lines)}")
 
     # Prioritize unseen chunks across nights while allowing up to 25% replay so it never starves/forgets.
-    seen_hashes = load_seen_hashes(args.seen_file)
     fresh_lines = [l for l in unique_lines if short_hash(l) not in seen_hashes]
     replay_lines = [l for l in unique_lines if short_hash(l) in seen_hashes]
+    if seen_hashes and not fresh_lines and not args.allow_replay_only:
+        raise RuntimeError(
+            "Fetched 0 fresh unseen chunks (all lines already in seen_hashes.txt). "
+            "Aborting round to prevent overfitting on duplicate data."
+        )
     rng.shuffle(fresh_lines)
     rng.shuffle(replay_lines)
     if seen_hashes and fresh_lines:
@@ -736,6 +845,7 @@ def main(argv=None):
     p.add_argument("--include-tinystories", type=int, default=0, help="Optional number of TinyStories records to mix in")
     p.add_argument("--include-qa", type=int, default=0, help="Optional number of Q&A instruction pairs to mix in")
     p.add_argument("--seed", type=int, default=None, help="Override daily UTC date seed")
+    p.add_argument("--allow-replay-only", action="store_true", help="Allow training even when 0 unseen fresh chunks were fetched")
     args = p.parse_args(argv)
     build_corpus(args)
     if args.include_tinystories > 0 or args.include_fineweb > 0 or args.include_code > 0 or args.include_code_qa > 0 or args.include_qa > 0:
