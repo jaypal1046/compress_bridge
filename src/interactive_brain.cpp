@@ -214,7 +214,12 @@ int main(int argc, char** argv) {
             if (prompt == "exit" || prompt == "quit") break;
             if (prompt.empty()) continue;
             try {
-                std::cout << model.generate(prompt, tokenizer, opts.max_tokens, opts.temp, opts.top_k) << '\n';
+                // Append a trailing space on raw continuations to match trailing-space BPE tokens.
+                std::string padded = prompt;
+                if (!padded.empty() && padded.back() != ' ' && padded.back() != '\n' && padded.back() != '\t') {
+                    padded.push_back(' ');
+                }
+                std::cout << model.generate(padded, tokenizer, opts.max_tokens, opts.temp, opts.top_k) << '\n';
             } catch (const std::invalid_argument& e) {
                 std::cerr << e.what() << '\n';
             }

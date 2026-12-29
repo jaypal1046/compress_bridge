@@ -414,19 +414,19 @@ def ascii_sparkline(values):
 
 
 EVAL_PROMPTS = [
-    ("English", "Once upon a time, a small"),
-    ("English", "The most important thing to learn is"),
-    ("Knowledge", "Wikipedia is a free"),
-    ("Knowledge", "In computer science, an algorithm is"),
-    ("Code", "def binary_search(items, target):"),
-    ("Code", "fn main() {"),
-    ("Q&A", "<|user|> What is Python? <|assistant|>"),
-    ("Q&A", "<|user|> How does HTTP work? <|assistant|>"),
+    ("English", "Once upon a time, a small "),
+    ("English", "The most important thing to learn is "),
+    ("Knowledge", "Wikipedia is a free "),
+    ("Knowledge", "In computer science, an algorithm is "),
+    ("Code", "def binary_search(items, target): "),
+    ("Code", "fn main() { "),
+    ("Q&A", "<|user|> What is Python? <|assistant|> "),
+    ("Q&A", "<|user|> How does HTTP work? <|assistant|> "),
 ]
 
 
 @torch.no_grad()
-def generate_samples(model, tokenizer_path, device, max_new_tokens=64, temperature=0.35):
+def generate_samples(model, tokenizer_path, device, max_new_tokens=64, temperature=0.7, top_k=40, rep_penalty=1.15):
     try:
         encode, decode, _ = load_bpe_tokenizer(tokenizer_path)
     except Exception as exc:
@@ -436,16 +436,27 @@ def generate_samples(model, tokenizer_path, device, max_new_tokens=64, temperatu
     rng = torch.Generator(device=device).manual_seed(1337)
     samples = []
     for category, prompt in EVAL_PROMPTS:
+        # Match current trailing-space BPE tokenization so incomplete prompts don't trigger <EOS>.
         ids = [2] + encode(prompt)  # <BOS>
         for _ in range(max_new_tokens):
             inp = torch.tensor([ids[-context:]], dtype=torch.long, device=device)
-            logits = model(inp)[0, -1] / max(temperature, 1e-5)
+            logits = model(inp)[0, -1].clone()
+            if rep_penalty != 1.0:
+                for tid in set(ids[-64:]):
+                    if logits[tid] > 0:
+                        logits[tid] /= rep_penalty
+                    else:
+                        logits[tid] *= rep_penalty
+            logits = logits / max(temperature, 1e-5)
+            if top_k:
+                vals, _ = torch.topk(logits, min(top_k, logits.size(-1)))
+                logits[logits < vals[-1]] = float("-inf")
             probs = F.softmax(logits, dim=-1)
             next_id = int(torch.multinomial(probs, 1, generator=rng).item())
             if next_id == 3:  # <EOS>
                 break
             ids.append(next_id)
-        samples.append({"category": category, "prompt": prompt, "output": decode(ids)})
+        samples.append({"category": category, "prompt": prompt.strip(), "output": decode(ids)})
     model.train()
     return samples
 

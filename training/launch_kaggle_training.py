@@ -33,13 +33,15 @@ def cli(*args):
 
 
 def dataset_exists(slug):
-    # Kaggle's ListDatasetFiles API returns 403 Forbidden (not 404) for non-existent private datasets.
-    # Querying our own dataset list avoids that false 403 while still failing loudly on invalid tokens.
+    # Prefer direct files lookup (immune to Warning lines before CSV output in Kaggle CLI 2.x).
+    fcheck = subprocess.run(["kaggle", "datasets", "files", str(slug)], text=True, capture_output=True)
+    if fcheck.returncode == 0 and "404" not in (fcheck.stdout + fcheck.stderr) and "403" not in (fcheck.stdout + fcheck.stderr):
+        return True
     import csv
     import io
     tail = slug.split("/")[-1]
     out = cli("datasets", "list", "--mine", "--search", tail, "--csv", "--page-size", "200")
-    lines = [line for line in out.splitlines() if line.strip()]
+    lines = [line for line in out.splitlines() if line.strip() and not line.lower().startswith("warning:")]
     if not lines or lines[0].lower().startswith("no datasets"):
         return False
     reader = csv.DictReader(io.StringIO("\n".join(lines)))
