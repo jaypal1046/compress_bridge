@@ -206,18 +206,31 @@ def sync_checkpoint_dataset(output: Path):
                 shutil.copyfile(output / extra, stage / extra)
         meta = {
             "id": CHECKPOINT_DATASET,
-            "title": "Compress Bridge v3 checkpoints",
+            "title": "Compress Bridge v4 checkpoints",
             "licenses": [{"name": "other"}],
-            "description": "Private resumable Compress Bridge v3 training checkpoints (tokenizer, frozen validation set, weights, optimizer state).",
+            "description": "Private resumable Compress Bridge v4 (Pre-Norm + RoPE + SwiGLU + tied) training checkpoints.",
         }
         (stage / "dataset-metadata.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+        # Robust existence check: works even when Kaggle CLI prints Warning lines before CSV output.
         tail = CHECKPOINT_DATASET.split("/")[-1]
-        check = subprocess.run(["kaggle", "datasets", "list", "--mine", "--search", tail, "--csv", "--page-size", "200"], env=env, capture_output=True, text=True)
-        exists = check.returncode == 0 and any(CHECKPOINT_DATASET.lower() == line.split(",")[0].strip().lower() for line in check.stdout.splitlines()[1:])
-        if exists:
-            run("kaggle", "datasets", "version", "-p", stage, "-m", "Nightly auto-train checkpoint", env=env)
+        exists = False
+        fcheck = subprocess.run(["kaggle", "datasets", "files", CHECKPOINT_DATASET], env=env, capture_output=True, text=True)
+        if fcheck.returncode == 0 and "404" not in (fcheck.stdout + fcheck.stderr) and "403" not in (fcheck.stdout + fcheck.stderr):
+            exists = True
         else:
-            run("kaggle", "datasets", "create", "-p", stage, env=env)
+            check = subprocess.run(["kaggle", "datasets", "list", "--mine", "--search", tail, "--csv", "--page-size", "200"], env=env, capture_output=True, text=True)
+            exists = check.returncode == 0 and any(CHECKPOINT_DATASET.lower() in line.lower() for line in check.stdout.splitlines())
+        cmd = (
+            ["kaggle", "datasets", "version", "-p", str(stage), "-m", "Auto-train checkpoint"]
+            if exists
+            else ["kaggle", "datasets", "create", "-p", str(stage)]
+        )
+        print(f"$ {' '.join(cmd)}", flush=True)
+        res = subprocess.run(cmd, env=env, text=True, capture_output=True)
+        combined = (res.stdout or "") + (res.stderr or "")
+        print(combined.strip(), flush=True)
+        if res.returncode != 0 or "Dataset creation error" in combined or "Dataset version error" in combined:
+            raise RuntimeError(f"Kaggle dataset sync failed (exists={exists}): {combined.strip()}")
         print(f"Synced private checkpoint dataset: {CHECKPOINT_DATASET}", flush=True)
 
 
