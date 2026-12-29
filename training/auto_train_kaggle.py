@@ -68,7 +68,7 @@ def get_secret(*names):
 def run(*cmd, cwd=None, env=None, check=True, timeout=None):
     printable = " ".join(str(c) for c in cmd)
     # Never print tokens in logs.
-    for secret_env in ("GITHUB_TOKEN", "KAGGLE_API_TOKEN", "KAGGLE_KEY"):
+    for secret_env in ("GITHUB_TOKEN", "KAGGLE_API_TOKEN", "KAGGLE_KEY", "HF_TOKEN", "HUGGINGFACE_HUB_TOKEN"):
         s = os.environ.get(secret_env)
         if s:
             printable = printable.replace(s, "***")
@@ -239,6 +239,12 @@ def main():
         print("GitHub token loaded from environment / Kaggle Secrets.", flush=True)
     else:
         print("No GitHub token found; using public clone (rate-limited).", flush=True)
+
+    hf_token = get_secret("HF_TOKEN", "HUGGINGFACE_HUB_TOKEN", "HUGGINGFACE_TOKEN")
+    if hf_token:
+        os.environ["HF_TOKEN"] = hf_token
+        os.environ["HUGGINGFACE_HUB_TOKEN"] = hf_token
+        print("HuggingFace token loaded from environment / Kaggle Secrets.", flush=True)
 
     output = Path(os.environ.get("CB_OUTPUT", "/kaggle/working/compress_bridge_v3"))
     output.mkdir(parents=True, exist_ok=True)

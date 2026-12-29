@@ -62,6 +62,11 @@ if [[ -n "${GITHUB_TOKEN:-}" ]]; then
 else
   echo "[secrets] No GITHUB_TOKEN set (public clone will be used; results push skipped)."
 fi
+if [[ -n "${HF_TOKEN:-}" || -n "${HUGGINGFACE_HUB_TOKEN:-}" ]]; then
+  echo "[secrets] HF_TOKEN loaded (authenticated HuggingFace downloads enabled)."
+else
+  echo "[secrets] No HF_TOKEN set (unauthenticated HF downloads; add HF_TOKEN in Colab Secrets for faster limits)."
+fi
 
 # 2. Check GPU (skipped in inspect-only mode).
 if [[ "${INSPECT_ONLY}" != "1" ]]; then
