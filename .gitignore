@@ -5,6 +5,8 @@
 *.dll
 *.so
 *.bin
+.bug/*
+plan/*
 
 # Build directories
 build/

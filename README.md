@@ -86,3 +86,27 @@ python training/test_parity.py --probe build/dev/checkpoint_probe.exe --cpp-chec
 ```
 
 Before longer GPU runs, curate and verify the source corpus, preserve held-out partitions and establish a baseline for generation quality. The next milestone is the GPU pilot, followed by a larger validated dataset and repeatable experiments; lattice and preference alignment come later.
+
+```
+#colab tranning section 
+
+import os
+from google.colab import userdata
+
+for k in ("KAGGLE_API_TOKEN", "GITHUB_TOKEN", "KAGGLE_USERNAME", "KAGGLE_KEY"):
+    try:
+        v = userdata.get(k)
+        if v:
+            os.environ[k] = v
+    except Exception:
+        pass
+
+os.environ["CB_MAX_SECONDS"] = "9000"    # 2.5 hr (fits safely under Colab's 2h50m limit)
+os.environ["CB_RESTORE_BEST"] = "1"      # ONLY for this first run (4.2165 -> 4.1307)
+os.environ["CB_INSPECT_ONLY"] = "0"
+
+!curl -fsSL https://raw.githubusercontent.com/jaypal1046/compress_bridge/96f3b27/training/run_colab_day_training.sh -o /tmp/run_colab.sh && bash /tmp/run_colab.sh
+
+# Optional: auto-disconnect Colab GPU when done so free units/time aren't wasted
+# from google.colab import runtime; runtime.unassign()
+```
