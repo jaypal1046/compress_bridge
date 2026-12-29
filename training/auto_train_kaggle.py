@@ -396,7 +396,7 @@ def main():
                     fetch_cmd.extend(["--seen-file", prior_seen])
                 if prior_offsets:
                     fetch_cmd.extend(["--offsets-file", prior_offsets])
-                run(*fetch_cmd, timeout=900)
+                run(*fetch_cmd, timeout=1800)
                 shutil.copyfile(data / "dataset_manifest.json", output / "dataset_manifest.json")
                 shutil.copyfile(data / "validation.txt", output / "validation.txt")
                 if (data / "seen_hashes.txt").is_file():

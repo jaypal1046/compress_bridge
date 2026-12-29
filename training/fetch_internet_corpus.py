@@ -334,26 +334,33 @@ def _save_offsets(path, offsets):
 
 
 def _open_stream(ds, cursor):
-    """Resume a HuggingFace IterableDataset from a saved state_dict (preferred) or integer offset."""
+    """Resume a HuggingFace IterableDataset from a saved state_dict (preferred) or small integer offset."""
     if isinstance(cursor, dict) and cursor and hasattr(ds, "load_state_dict"):
         try:
             ds.load_state_dict(cursor)
             return ds, iter(ds), 0, "state_dict"
         except Exception as exc:
-            print(f"[stream] load_state_dict failed ({exc}); falling back to offset 0.", flush=True)
+            print(f"[stream] load_state_dict failed ({exc}); falling back to shuffled start.", flush=True)
             return ds, iter(ds), 0, "fallback_0"
     offset = int(cursor) if isinstance(cursor, (int, float)) else 0
-    if offset > 0:
+    if 0 < offset <= 50_000:
         import itertools
         try:
-            # Skip deterministically with islice when no state_dict is stored yet
-            # (avoids datasets' streaming .skip() bug observed in Run #13 returning rows from 0).
-            it = iter(ds)
-            if offset <= 200_000:
-                return ds, itertools.islice(it, offset, None), offset, "islice"
-            return ds, iter(ds.skip(offset)), offset, "skip"
+            return ds, itertools.islice(iter(ds), offset, None), offset, "islice"
         except Exception as exc:
-            print(f"[stream] skip({offset}) fallback to 0: {exc}", flush=True)
+            print(f"[stream] islice({offset}) fallback to 0: {exc}", flush=True)
+    elif offset > 50_000:
+        # Huge legacy integer offsets (e.g. 919k / 1.74M) force streaming to download and discard
+        # millions of rows before returning a single chunk (caused 900s timeout on Colab).
+        # Start from a fresh seeded shard shuffle instead; seen_hashes filters any already-seen chunks.
+        import random
+        seed = random.SystemRandom().randint(1, 2_000_000_000)
+        print(f"[stream] legacy offset {offset:,} > 50,000; starting seeded shuffle(seed={seed}) instead of slow skip.", flush=True)
+        try:
+            shuf = ds.shuffle(seed=seed, buffer_size=1000)
+            return shuf, iter(shuf), 0, f"shuffle({seed})"
+        except Exception as exc:
+            print(f"[stream] shuffle fallback to start: {exc}", flush=True)
     return ds, iter(ds), 0, "start"
 
 
