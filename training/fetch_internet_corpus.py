@@ -350,17 +350,11 @@ def _open_stream(ds, cursor):
         except Exception as exc:
             print(f"[stream] islice({offset}) fallback to 0: {exc}", flush=True)
     elif offset > 50_000:
-        # Huge legacy integer offsets (e.g. 919k / 1.74M) force streaming to download and discard
-        # millions of rows before returning a single chunk (caused 900s timeout on Colab).
-        # Start from a fresh seeded shard shuffle instead; seen_hashes filters any already-seen chunks.
-        import random
-        seed = random.SystemRandom().randint(1, 2_000_000_000)
-        print(f"[stream] legacy offset {offset:,} > 50,000; starting seeded shuffle(seed={seed}) instead of slow skip.", flush=True)
-        try:
-            shuf = ds.shuffle(seed=seed, buffer_size=1000)
-            return shuf, iter(shuf), 0, f"shuffle({seed})"
-        except Exception as exc:
-            print(f"[stream] shuffle fallback to start: {exc}", flush=True)
+        # Huge legacy integer offsets (e.g. 919k / 1.74M) cause streaming skip timeouts,
+        # and .shuffle(buffer_size=...) OOM-kills 12.7 GB Colab RAM (SIGKILL 9) on 2,410 Parquet shards.
+        # Start directly from 0; seen_hashes skips already-seen chunks and state_dict saves the real cursor.
+        print(f"[stream] legacy offset {offset:,} > 50,000; starting directly from 0 (seen_hashes filters duplicates).", flush=True)
+        return ds, iter(ds), 0, "reset_0"
     return ds, iter(ds), 0, "start"
 
 
