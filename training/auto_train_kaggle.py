@@ -93,7 +93,7 @@ def clone_repo(dest: Path, gh_token: str | None):
 
 
 def find_prior_file(filename: str) -> Path | None:
-    root = Path("/kaggle/input")
+    root = Path(os.environ.get("CB_INPUT", "/kaggle/input"))
     if not root.exists():
         return None
     matches = sorted(root.rglob(filename))
