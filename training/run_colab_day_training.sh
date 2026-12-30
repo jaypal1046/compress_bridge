@@ -90,6 +90,18 @@ kaggle datasets download -d "${CHECKPOINT_DATASET}" -p "${INPUT_DIR}" --unzip --
 echo "Downloaded files in ${INPUT_DIR}:"
 ls -lh "${INPUT_DIR}"
 
+# 4b. Safety guard: refuse to start from Step 0 on Colab if existing checkpoint files are missing.
+if [[ "${CB_ALLOW_FRESH_START:-0}" != "1" ]]; then
+  for req in last.pt weights.bin tokenizer.bin; do
+    if [[ ! -s "${INPUT_DIR}/${req}" ]]; then
+      echo "ERROR: Required checkpoint file missing after Kaggle download: ${INPUT_DIR}/${req}" >&2
+      echo "Aborting so we NEVER accidentally start from Step 0 and overwrite your Kaggle dataset." >&2
+      echo "(Set CB_ALLOW_FRESH_START=1 only if you intentionally want a brand-new model.)" >&2
+      exit 1
+    fi
+  done
+fi
+
 # 5. Inspect & validate last night's training before starting daytime training.
 echo ""
 echo "=== Step 2/3: Inspecting last night's training state ==="

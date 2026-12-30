@@ -194,6 +194,25 @@ def sync_checkpoint_dataset(output: Path):
     if kaggle_user and kaggle_key:
         env["KAGGLE_USERNAME"] = kaggle_user
         env["KAGGLE_KEY"] = kaggle_key
+
+    # Anti-overwrite guard: refuse to overwrite a higher-step remote checkpoint with a fresh/lower-step run.
+    if os.environ.get("CB_ALLOW_STEP_REGRESSION", "0") != "1":
+        local_summary = output / "run_summary.json"
+        if local_summary.is_file():
+            local_step = int(json.loads(local_summary.read_text(encoding="utf-8")).get("step", 0))
+            with tempfile.TemporaryDirectory() as check_tmp:
+                dl = subprocess.run(
+                    ["kaggle", "datasets", "download", CHECKPOINT_DATASET, "-f", "run_summary.json", "-p", check_tmp, "--force"],
+                    env=env, capture_output=True, text=True,
+                )
+                rs_path = Path(check_tmp) / "run_summary.json"
+                if dl.returncode == 0 and rs_path.is_file():
+                    remote_step = int(json.loads(rs_path.read_text(encoding="utf-8")).get("step", 0))
+                    if local_step < remote_step:
+                        raise RuntimeError(
+                            f"[anti-overwrite guard] Refusing to upload step {local_step:,} over higher remote step {remote_step:,} "
+                            f"in {CHECKPOINT_DATASET}! (Set CB_ALLOW_STEP_REGRESSION=1 only if intentional.)"
+                        )
     required = ["last.pt", "weights.bin", "tokenizer.bin", "validation.txt", "metrics.json", "TRAINING_STATUS.md"]
     present = [f for f in required if (output / f).is_file()]
     with tempfile.TemporaryDirectory() as tmp:
