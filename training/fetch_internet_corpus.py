@@ -672,8 +672,10 @@ def fetch_dolly_qa_optional(count, offset=0, seen_hashes=None):
             resp = " ".join(str(row.get("response", "")).split())
             if not instr or not resp:
                 continue
-            q = f"{instr} {ctx}".strip() if ctx else instr
-            text = f"<|user|> {q} <|assistant|> {resp}"
+            if ctx:
+                text = f"<|result|> {ctx} <|user|> {instr} <|assistant|> {resp}"
+            else:
+                text = f"<|user|> {instr} <|assistant|> {resp}"
             if 35 <= len(text) <= 2400:
                 if seen_hashes and short_hash(text) in seen_hashes:
                     skipped_seen += 1
@@ -693,6 +695,67 @@ def fetch_dolly_qa_optional(count, offset=0, seen_hashes=None):
     return lines, {
         "source": "databricks/databricks-dolly-15k",
         "license": "CC-BY-SA-3.0",
+        "chunks": len(lines),
+        "rows_read": rows_read,
+        "skipped_seen": skipped_seen,
+        "mode": mode,
+        "cursor_start": _cursor_label(offset),
+        "cursor_end": _cursor_label(new_cursor),
+    }, new_cursor
+
+
+def fetch_ultrachat_optional(count, offset=0, seen_hashes=None):
+    """Fetch real multi-turn conversational chat pairs (UltraChat-200k)."""
+    try:
+        from datasets import load_dataset
+    except ImportError:
+        return [], {"source": "HuggingFaceH4/ultrachat_200k", "skipped": True, "chunks": 0}, offset
+    try:
+        ds = load_dataset("HuggingFaceH4/ultrachat_200k", split="train_sft", streaming=True)
+    except Exception as exc:
+        print(f"[ultrachat] failed to load dataset: {exc}", flush=True)
+        return [], {"source": "HuggingFaceH4/ultrachat_200k", "error": str(exc), "chunks": 0}, offset
+    ds, it, used_offset, mode = _open_stream(ds, offset)
+    lines = []
+    rows_read = 0
+    skipped_seen = 0
+    try:
+        for row in it:
+            rows_read += 1
+            msgs = row.get("messages") or []
+            parts = []
+            for m in msgs:
+                role = m.get("role")
+                content = " ".join(str(m.get("content", "")).split())
+                if not content or role not in ("user", "assistant"):
+                    continue
+                tag = "<|user|>" if role == "user" else "<|assistant|>"
+                chunk = f"{tag} {content}"
+                if sum(len(p) for p in parts) + len(chunk) > 2200 and parts:
+                    break
+                parts.append(chunk)
+            if len(parts) < 2 or not parts[0].startswith("<|user|>"):
+                continue
+            text = " ".join(parts)
+            if 40 <= len(text) <= 2400:
+                if seen_hashes and short_hash(text) in seen_hashes:
+                    skipped_seen += 1
+                    continue
+                lines.append(text)
+                if len(lines) >= count:
+                    break
+    finally:
+        if hasattr(it, "close"):
+            try:
+                it.close()
+            except Exception:
+                pass
+        new_cursor = _save_stream_cursor(ds, used_offset, rows_read, bool(lines))
+        del it, ds
+        gc.collect()
+    return lines, {
+        "source": "HuggingFaceH4/ultrachat_200k",
+        "license": "MIT",
         "chunks": len(lines),
         "rows_read": rows_read,
         "skipped_seen": skipped_seen,
@@ -820,6 +883,13 @@ def build_corpus(args):
         all_lines.extend(dolly_lines)
         source_meta["dolly_qa"] = dmeta
         print(f"[dolly_qa] {len(dolly_lines)} fresh chunks (mode={dmeta.get('mode')}, skipped_seen={dmeta.get('skipped_seen', 0)}, cursor={dmeta.get('cursor_start')} -> {dmeta.get('cursor_end')})", flush=True)
+
+        uc_target = max(1, args.include_qa)
+        uc_lines, umeta, new_uoff = fetch_ultrachat_optional(uc_target, offset=offsets.get("ultrachat", 0), seen_hashes=seen_hashes)
+        offsets["ultrachat"] = new_uoff
+        all_lines.extend(uc_lines)
+        source_meta["ultrachat"] = umeta
+        print(f"[ultrachat] {len(uc_lines)} fresh chunks (mode={umeta.get('mode')}, skipped_seen={umeta.get('skipped_seen', 0)}, cursor={umeta.get('cursor_start')} -> {umeta.get('cursor_end')})", flush=True)
 
     _save_offsets(args.output / "stream_offsets.json", offsets)
 
