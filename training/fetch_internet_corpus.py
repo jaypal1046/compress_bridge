@@ -649,6 +649,72 @@ def fetch_qa_optional(count, offset=0, seen_hashes=None):
     }, new_cursor
 
 
+def fetch_dolly_qa_optional(count, offset=0, seen_hashes=None):
+    """Fetch clean human-written general Q&A / conversation pairs (Dolly-15k)."""
+    try:
+        from datasets import load_dataset
+    except ImportError:
+        return [], {"source": "databricks/databricks-dolly-15k", "skipped": True, "chunks": 0}, offset
+    try:
+        ds = load_dataset("databricks/databricks-dolly-15k", split="train", streaming=True)
+    except Exception as exc:
+        print(f"[dolly_qa] failed to load dataset: {exc}", flush=True)
+        return [], {"source": "databricks/databricks-dolly-15k", "error": str(exc), "chunks": 0}, offset
+    ds, it, used_offset, mode = _open_stream(ds, offset)
+    lines = []
+    rows_read = 0
+    skipped_seen = 0
+    try:
+        for row in it:
+            rows_read += 1
+            instr = " ".join(str(row.get("instruction", "")).split())
+            ctx = " ".join(str(row.get("context", "")).split())
+            resp = " ".join(str(row.get("response", "")).split())
+            if not instr or not resp:
+                continue
+            q = f"{instr} {ctx}".strip() if ctx else instr
+            text = f"<|user|> {q} <|assistant|> {resp}"
+            if 35 <= len(text) <= 2400:
+                if seen_hashes and short_hash(text) in seen_hashes:
+                    skipped_seen += 1
+                    continue
+                lines.append(text)
+                if len(lines) >= count:
+                    break
+    finally:
+        if hasattr(it, "close"):
+            try:
+                it.close()
+            except Exception:
+                pass
+        new_cursor = _save_stream_cursor(ds, used_offset, rows_read, bool(lines))
+        del it, ds
+        gc.collect()
+    return lines, {
+        "source": "databricks/databricks-dolly-15k",
+        "license": "CC-BY-SA-3.0",
+        "chunks": len(lines),
+        "rows_read": rows_read,
+        "skipped_seen": skipped_seen,
+        "mode": mode,
+        "cursor_start": _cursor_label(offset),
+        "cursor_end": _cursor_label(new_cursor),
+    }, new_cursor
+
+
+def load_identity_sft_lines():
+    """Load curated local identity / greeting / core-fact SFT pairs for Pebble."""
+    path = Path(__file__).resolve().parent / "pebble_identity_sft.txt"
+    if not path.is_file():
+        return []
+    lines = []
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        clean = " ".join(raw.split())
+        if clean.startswith("<|user|>") and "<|assistant|>" in clean and len(clean) >= 30:
+            lines.append(clean)
+    return lines
+
+
 def short_hash(line):
     return hashlib.sha256(line.encode("utf-8")).hexdigest()[:16]
 
@@ -748,6 +814,13 @@ def build_corpus(args):
         source_meta["qa"] = meta
         print(f"[qa] {len(qa_lines)} fresh chunks (mode={meta.get('mode')}, skipped_seen={meta.get('skipped_seen', 0)}, cursor={meta.get('cursor_start')} -> {meta.get('cursor_end')})", flush=True)
 
+        dolly_target = max(1, args.include_qa)
+        dolly_lines, dmeta, new_doff = fetch_dolly_qa_optional(dolly_target, offset=offsets.get("dolly_qa", 0), seen_hashes=seen_hashes)
+        offsets["dolly_qa"] = new_doff
+        all_lines.extend(dolly_lines)
+        source_meta["dolly_qa"] = dmeta
+        print(f"[dolly_qa] {len(dolly_lines)} fresh chunks (mode={dmeta.get('mode')}, skipped_seen={dmeta.get('skipped_seen', 0)}, cursor={dmeta.get('cursor_start')} -> {dmeta.get('cursor_end')})", flush=True)
+
     _save_offsets(args.output / "stream_offsets.json", offsets)
 
     # Deduplicate cleanly.
@@ -755,7 +828,8 @@ def build_corpus(args):
     unique_lines = []
     for line in all_lines:
         clean = " ".join(line.split())
-        if len(clean) >= 60 and clean not in seen:
+        min_len = 30 if clean.startswith("<|user|>") else 60
+        if len(clean) >= min_len and clean not in seen:
             seen.add(clean)
             unique_lines.append(clean)
 
@@ -802,6 +876,19 @@ def build_corpus(args):
     # Persist updated seen hashes to output directory so auto_train_kaggle can sync it.
     updated_hashes = seen_hashes | {short_hash(l) for l in unique_lines}
     save_seen_hashes(args.output / "seen_hashes.txt", updated_hashes)
+
+    # Mix curated Pebble identity, greetings, multi-turn topic switches, and core facts into every SFT round.
+    identity_added = 0
+    if args.include_qa > 0:
+        id_lines = load_identity_sft_lines()
+        if id_lines:
+            repeats = 5
+            mix = id_lines * repeats
+            unique_lines.extend(mix)
+            rng.shuffle(unique_lines)
+            identity_added = len(mix)
+            source_meta["pebble_identity"] = {"unique": len(id_lines), "repeats": repeats, "chunks": identity_added}
+            print(f"[pebble_identity] mixed {len(id_lines)} x {repeats} = {identity_added} curated SFT pairs", flush=True)
 
     train_path = args.output / "train.txt"
     val_path = args.output / "validation.txt"
