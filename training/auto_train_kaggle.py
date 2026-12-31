@@ -29,7 +29,7 @@ CHECKPOINT_DATASET = os.environ.get("CB_CHECKPOINT_DATASET", "jaypal1046/compres
 
 # 4 hr/night (2 x 2 hr sessions) = 28 hr/week, safely under Kaggle's 30 hr/week GPU quota.
 MAX_SECONDS = int(os.environ.get("CB_MAX_SECONDS", "14400"))
-BATCH_SIZE = int(os.environ.get("CB_BATCH_SIZE", "8"))
+BATCH_SIZE = int(os.environ.get("CB_BATCH_SIZE", "4"))
 MERGES = int(os.environ.get("CB_MERGES", "16124"))  # 4 special + 256 bytes + 16124 merges = 16,384 vocab
 MODEL_ARCH = os.environ.get("CB_ARCH", "v4")
 MODEL_SIZE = os.environ.get("CB_MODEL_SIZE", "sprout")

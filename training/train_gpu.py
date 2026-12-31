@@ -519,7 +519,7 @@ MODEL_PRESETS = {
     "small": (256, 4, 8, 1024, 128),
     "medium": (384, 6, 6, 1536, 256),
     "large": (512, 8, 8, 2048, 256),
-    "sprout": (768, 12, 12, 2560, 512),  # ~112M params w/ 16k vocab, RoPE + SwiGLU + tied
+    "sprout": (768, 12, 12, 2560, 1024),  # ~112M params w/ 16k vocab, 1024 ctx, RoPE + SwiGLU + tied
 }
 
 
