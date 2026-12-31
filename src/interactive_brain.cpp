@@ -1,9 +1,12 @@
 #include "mini_transformer.h"
 #include "next_token.h"
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <random>
 #include <stdexcept>
@@ -20,18 +23,22 @@ struct Options {
     bool chat = false;
     int steps = 100;
     int merges = 256;
-    int max_tokens = 50;
+    int max_tokens = 120;
     int top_k = 40;
+    float top_p = 0.9f;
     float temp = 0.7f;
+    float rep_penalty = 1.15f;
+    uint32_t seed = 0;
+    bool stream = true;
     fs::path data = "brain_data";
     fs::path state = "models/v3";
 };
 
 void usage() {
     std::cout << "Compress Bridge - experimental independent language model\n"
-              << "Usage: interactive_brain [--train] [--tiny] [--auto-config] [--chat]\n"
-              << "       [--steps N] [--merges N] [--max-tokens N] [--top-k N] [--temp F]\n"
-              << "       [--data PATH] [--state PATH]\n"
+              << "Usage: interactive_brain [--train] [--tiny] [--auto-config] [--chat] [--no-stream]\n"
+              << "       [--steps N] [--merges N] [--max-tokens N] [--top-k N] [--top-p F]\n"
+              << "       [--temp F] [--rep-penalty F] [--seed N] [--data PATH] [--state PATH]\n"
               << "Run from the repository root. Train first; inference never trains automatically.\n";
 }
 
@@ -42,10 +49,10 @@ int positive_int(const std::string& value, bool allow_zero = false) {
     return n;
 }
 
-float positive_float(const std::string& value) {
+float non_negative_float(const std::string& value, const std::string& name, float min_val = 0.0f) {
     std::size_t end = 0;
     float f = std::stof(value, &end);
-    if (end != value.size() || !std::isfinite(f) || f <= 0.0f) throw std::invalid_argument("Invalid temperature: " + value);
+    if (end != value.size() || !std::isfinite(f) || f < min_val) throw std::invalid_argument("Invalid " + name + ": " + value);
     return f;
 }
 
@@ -57,15 +64,24 @@ Options parse(int argc, char** argv) {
         else if (arg == "--tiny") opts.tiny = true;
         else if (arg == "--auto-config") opts.auto_config = true;
         else if (arg == "--chat") opts.chat = true;
+        else if (arg == "--no-stream") opts.stream = false;
         else if (arg == "--steps" || arg == "--merges" || arg == "--max-tokens" ||
-                 arg == "--top-k" || arg == "--temp" || arg == "--data" || arg == "--state") {
+                 arg == "--top-k" || arg == "--top-p" || arg == "--temp" ||
+                 arg == "--rep-penalty" || arg == "--seed" ||
+                 arg == "--data" || arg == "--state") {
             if (i + 1 == argc) throw std::invalid_argument("Missing value for " + arg);
             std::string value = argv[++i];
             if (arg == "--steps") opts.steps = positive_int(value);
             else if (arg == "--merges") opts.merges = positive_int(value, true);
             else if (arg == "--max-tokens") opts.max_tokens = positive_int(value);
-            else if (arg == "--top-k") opts.top_k = positive_int(value);
-            else if (arg == "--temp") opts.temp = positive_float(value);
+            else if (arg == "--top-k") opts.top_k = positive_int(value, true);
+            else if (arg == "--top-p") {
+                opts.top_p = non_negative_float(value, "top-p", 0.01f);
+                if (opts.top_p > 1.0f) throw std::invalid_argument("Invalid top-p: " + value);
+            }
+            else if (arg == "--temp") opts.temp = non_negative_float(value, "temperature", 0.0f);
+            else if (arg == "--rep-penalty") opts.rep_penalty = non_negative_float(value, "rep-penalty", 1.0f);
+            else if (arg == "--seed") opts.seed = static_cast<uint32_t>(positive_int(value, true));
             else if (arg == "--data") opts.data = value;
             else opts.state = value;
         } else throw std::invalid_argument("Unknown option: " + arg);
@@ -175,42 +191,66 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (opts.chat) {
-            std::cout << "Multi-turn chat mode (<|user|> / <|assistant|>). Type 'reset' to clear or 'exit' to quit.\n";
+            std::cout << "Multi-turn chat mode (<|user|> / <|assistant|>). [temp=" << opts.temp
+                      << " top_k=" << opts.top_k << " top_p=" << opts.top_p
+                      << " rep=" << opts.rep_penalty << "]\n"
+                      << "Type 'reset' to clear or 'exit' to quit.\n";
             std::vector<std::pair<std::string, std::string>> turns;
             std::string prompt;
-            while (std::cout << "\nyou> " && std::getline(std::cin, prompt)) {
+            while (std::cout << "\nyou> " << std::flush && std::getline(std::cin, prompt)) {
                 if (prompt == "exit" || prompt == "quit") break;
                 if (prompt == "reset") { turns.clear(); std::cout << "(history cleared)\n"; continue; }
                 if (prompt.empty()) continue;
                 try {
-                    std::string full;
                     auto build_prompt = [&]() {
                         std::string s;
                         for (const auto& t : turns) s += "<|user|> " + t.first + " <|assistant|> " + t.second + " ";
                         s += "<|user|> " + prompt + " <|assistant|> ";
                         return s;
                     };
-                    full = build_prompt();
+                    std::string full = build_prompt();
                     // Trim oldest turns if prompt approaches model context limit.
                     const std::size_t budget = config.max_seq_length > 8 ? static_cast<std::size_t>(config.max_seq_length - 8) : 1;
                     while (!turns.empty() && tokenizer.encode(full).size() >= budget) {
                         turns.erase(turns.begin());
                         full = build_prompt();
                     }
-                    std::string reply = model.generate(full, tokenizer, opts.max_tokens, opts.temp, opts.top_k);
+                    int gen_count = 0;
+                    const auto t0 = std::chrono::steady_clock::now();
+                    if (opts.stream) std::cout << "ai> " << std::flush;
+                    std::string streamed;
+                    std::function<void(const std::string&)> cb;
+                    if (opts.stream) {
+                        cb = [&](const std::string& piece) {
+                            ++gen_count;
+                            streamed += piece;
+                            if (streamed.find("<|user|>") == std::string::npos) {
+                                std::cout << piece << std::flush;
+                            }
+                        };
+                    } else {
+                        cb = [&](const std::string&) { ++gen_count; };
+                    }
+                    std::string reply = model.generate(full, tokenizer, opts.max_tokens, opts.temp,
+                                                       opts.top_k, opts.top_p, opts.rep_penalty, opts.seed, cb);
+                    const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
                     auto stop = reply.find("<|user|>");
                     if (stop != std::string::npos) reply = reply.substr(0, stop);
+                    if (!opts.stream) std::cout << "ai> " << reply;
+                    std::cout << "\n[" << gen_count << " tok | " << std::fixed << std::setprecision(1)
+                              << (secs > 0.0 ? gen_count / secs : 0.0) << " tok/s]\n";
                     turns.emplace_back(prompt, reply);
-                    std::cout << "ai> " << reply << '\n';
                 } catch (const std::invalid_argument& e) {
                     std::cerr << e.what() << '\n';
                 }
             }
             return 0;
         }
-        std::cout << "Experimental local text continuation. Type exit to quit.\n";
+        std::cout << "Experimental local text continuation. [temp=" << opts.temp
+                  << " top_k=" << opts.top_k << " top_p=" << opts.top_p
+                  << " rep=" << opts.rep_penalty << "] Type exit to quit.\n";
         std::string prompt;
-        while (std::cout << "\n> " && std::getline(std::cin, prompt)) {
+        while (std::cout << "\n> " << std::flush && std::getline(std::cin, prompt)) {
             if (prompt == "exit" || prompt == "quit") break;
             if (prompt.empty()) continue;
             try {
@@ -219,7 +259,18 @@ int main(int argc, char** argv) {
                 if (!padded.empty() && padded.back() != ' ' && padded.back() != '\n' && padded.back() != '\t') {
                     padded.push_back(' ');
                 }
-                std::cout << model.generate(padded, tokenizer, opts.max_tokens, opts.temp, opts.top_k) << '\n';
+                int gen_count = 0;
+                const auto t0 = std::chrono::steady_clock::now();
+                std::function<void(const std::string&)> cb = [&](const std::string& piece) {
+                    ++gen_count;
+                    if (opts.stream) std::cout << piece << std::flush;
+                };
+                std::string out = model.generate(padded, tokenizer, opts.max_tokens, opts.temp,
+                                                 opts.top_k, opts.top_p, opts.rep_penalty, opts.seed, cb);
+                const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                if (!opts.stream) std::cout << out;
+                std::cout << "\n[" << gen_count << " tok | " << std::fixed << std::setprecision(1)
+                          << (secs > 0.0 ? gen_count / secs : 0.0) << " tok/s]\n";
             } catch (const std::invalid_argument& e) {
                 std::cerr << e.what() << '\n';
             }

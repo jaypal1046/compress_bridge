@@ -903,7 +903,13 @@ std::vector<float> MiniTransformer::predict_next_with_cache(
     return logits;
 }
 
-std::string MiniTransformer::generate(const std::string& prompt, BPETokenizer& tokenizer, int max_tokens, float temperature, int top_k) {
+std::string MiniTransformer::generate(
+    const std::string& prompt, BPETokenizer& tokenizer, int max_tokens,
+    float temperature, int top_k, float top_p, float rep_penalty,
+    uint32_t seed, const std::function<void(const std::string&)>& on_token) {
+    if (is_v4_) {
+        return generate_v4(prompt, tokenizer, max_tokens, temperature, top_k, top_p, rep_penalty, seed, on_token);
+    }
     std::vector<int> tokens = tokenizer.encode(prompt);
     tokens.insert(tokens.begin(), tokenizer.get_bos_token());
     if (tokens.size() >= static_cast<size_t>(config_.max_seq_length))
@@ -913,11 +919,12 @@ std::string MiniTransformer::generate(const std::string& prompt, BPETokenizer& t
     for (int i = 0; i < max_tokens; i++) {
         if (tokens.size() >= (size_t)config_.max_seq_length) break;
         std::vector<float> probabilities = predict_next(tokens);
-        int next_token = sample_top_p_top_k(probabilities, temperature, top_k, 0.9f, history);
+        int next_token = sample_top_p_top_k(probabilities, temperature, top_k, top_p, history);
         if (next_token == tokenizer.get_eos_token() || next_token == 0) break;
         tokens.push_back(next_token);
         history.push_back(next_token);
         if (history.size() > 15) history.erase(history.begin());
+        if (on_token) on_token(tokenizer.decode({next_token}));
     }
     return tokenizer.decode(std::vector<int>(tokens.begin() + prompt_length, tokens.end()));
 }

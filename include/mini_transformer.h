@@ -13,6 +13,8 @@
 #include <string>
 #include <memory>
 #include <unordered_map>
+#include <cstdint>
+#include <functional>
 
 // Mini-Transformer: Real AI Language Model
 // Architecture: GPT-style decoder-only transformer
@@ -51,7 +53,11 @@ public:
         BPETokenizer& tokenizer,
         int max_tokens = 50,
         float temperature = 0.8f,
-        int top_k = 40
+        int top_k = 40,
+        float top_p = 0.9f,
+        float rep_penalty = 1.15f,
+        uint32_t seed = 0,
+        const std::function<void(const std::string&)>& on_token = nullptr
     );
 
     // Inference: Generate with KV-Cache (50x faster)
@@ -137,6 +143,11 @@ private:
     std::vector<ParameterRow> parameter_rows();
     Matrix reference_forward(const std::vector<int>& tokens, std::vector<ReferenceLayerCache>* caches = nullptr);
     Matrix reference_forward_v4(const std::vector<int>& tokens);
+    std::vector<float> forward_v4_cached_logits(const std::vector<int>& tokens, size_t start_pos,
+                                                std::vector<Matrix>& k_cache, std::vector<Matrix>& v_cache);
+    std::string generate_v4(const std::string& prompt, BPETokenizer& tokenizer, int max_tokens,
+                            float temperature, int top_k, float top_p, float rep_penalty,
+                            uint32_t seed, const std::function<void(const std::string&)>& on_token);
     float reference_gradients(const std::vector<int>& tokens, const std::vector<int>& targets);
     void apply_reference_gradients(float learning_rate);
     friend struct ModelTestAccess;

@@ -1,7 +1,9 @@
 #include "mini_transformer.h"
 #include <algorithm>
 #include <cmath>
+#include <random>
 #include <stdexcept>
+#include <unordered_set>
 
 namespace {
 using Matrix = std::vector<std::vector<float>>;
@@ -166,6 +168,198 @@ MiniTransformer::Matrix MiniTransformer::reference_forward_v4(const std::vector<
         add(x, matmul(gate, l.w_down));
     }
     return rms_gamma(x, weights_.final_norm_gamma);
+}
+
+std::vector<float> MiniTransformer::forward_v4_cached_logits(
+    const std::vector<int>& tokens, size_t start_pos,
+    std::vector<Matrix>& k_cache, std::vector<Matrix>& v_cache) {
+    const size_t n = tokens.size(), d = config_.embedding_dim, heads = config_.num_heads, dh = d / heads;
+    if (!n || start_pos + n > static_cast<size_t>(config_.max_seq_length))
+        throw std::invalid_argument("Invalid context length");
+    if (dh % 2 != 0) throw std::invalid_argument("v4 RoPE requires even head dimension");
+    if (k_cache.size() != weights_.layers.size()) {
+        k_cache.assign(weights_.layers.size(), Matrix{});
+        v_cache.assign(weights_.layers.size(), Matrix{});
+    }
+
+    Matrix x = zeros(n, d);
+    for (size_t t = 0; t < n; ++t) {
+        if (tokens[t] < 0 || tokens[t] >= config_.vocab_size) throw std::invalid_argument("Invalid token ID");
+        x[t] = weights_.token_embeddings[tokens[t]];
+    }
+
+    auto rms_gamma = [&](const Matrix& inp, const std::vector<float>& gamma) {
+        Matrix y = inp;
+        for (size_t t = 0; t < inp.size(); ++t) {
+            const float r = inverse_rms(inp[t]);
+            for (size_t i = 0; i < gamma.size(); ++i) y[t][i] = inp[t][i] * r * gamma[i];
+        }
+        return y;
+    };
+
+    std::vector<float> inv_freq(dh / 2);
+    for (size_t i = 0; i < dh; i += 2)
+        inv_freq[i / 2] = std::pow(10000.0f, -static_cast<float>(i) / static_cast<float>(dh));
+
+    auto apply_rope = [&](Matrix& mat) {
+        for (size_t t = 0; t < n; ++t) {
+            const float pos = static_cast<float>(start_pos + t);
+            for (size_t h = 0; h < heads; ++h) {
+                const size_t base = h * dh;
+                for (size_t i = 0; i < dh; i += 2) {
+                    const float angle = pos * inv_freq[i / 2];
+                    const float cs = std::cos(angle), sn = std::sin(angle);
+                    const float x0 = mat[t][base + i], x1 = mat[t][base + i + 1];
+                    mat[t][base + i] = x0 * cs - x1 * sn;
+                    mat[t][base + i + 1] = x0 * sn + x1 * cs;
+                }
+            }
+        }
+    };
+
+    const float scale = 1.0f / std::sqrt(static_cast<float>(dh));
+    for (size_t li = 0; li < weights_.layers.size(); ++li) {
+        const auto& l = weights_.layers[li];
+        Matrix h1 = rms_gamma(x, l.ln1_gamma);
+        Matrix q = matmul(h1, l.query_weight);
+        Matrix k = matmul(h1, l.key_weight);
+        Matrix v = matmul(h1, l.value_weight);
+        apply_rope(q);
+        apply_rope(k);
+
+        auto& kc = k_cache[li];
+        auto& vc = v_cache[li];
+        kc.reserve(start_pos + n);
+        vc.reserve(start_pos + n);
+        for (size_t t = 0; t < n; ++t) {
+            kc.push_back(std::move(k[t]));
+            vc.push_back(std::move(v[t]));
+        }
+
+        Matrix attended = zeros(n, d);
+        for (size_t h = 0; h < heads; ++h) {
+            const size_t begin = h * dh, end = begin + dh;
+            for (size_t t = 0; t < n; ++t) {
+                const size_t ctx_len = start_pos + t + 1;
+                std::vector<float> scores(ctx_len, 0.0f);
+                for (size_t j = 0; j < ctx_len; ++j) {
+                    float dot = 0.0f;
+                    for (size_t kk = begin; kk < end; ++kk) dot += q[t][kk] * kc[j][kk];
+                    scores[j] = dot * scale;
+                }
+                const float mx = *std::max_element(scores.begin(), scores.end());
+                float sum = 0.0f;
+                for (size_t j = 0; j < ctx_len; ++j) { scores[j] = std::exp(scores[j] - mx); sum += scores[j]; }
+                const float inv_sum = 1.0f / sum;
+                for (size_t j = 0; j < ctx_len; ++j) {
+                    const float w = scores[j] * inv_sum;
+                    for (size_t kk = begin; kk < end; ++kk) attended[t][kk] += w * vc[j][kk];
+                }
+            }
+        }
+        add(x, matmul(attended, l.output_weight));
+
+        Matrix h2 = rms_gamma(x, l.ln2_gamma);
+        Matrix gate = matmul(h2, l.w_gate);
+        Matrix up = matmul(h2, l.w_up);
+        for (size_t t = 0; t < n; ++t)
+            for (size_t j = 0; j < gate[t].size(); ++j)
+                gate[t][j] = (gate[t][j] / (1.0f + std::exp(-gate[t][j]))) * up[t][j];
+        add(x, matmul(gate, l.w_down));
+    }
+
+    // Final RMSNorm + tied embedding projection only for the last token.
+    const auto& last_x = x.back();
+    const float r = inverse_rms(last_x);
+    std::vector<float> last_h(d);
+    for (size_t i = 0; i < d; ++i) last_h[i] = last_x[i] * r * weights_.final_norm_gamma[i];
+
+    std::vector<float> logits(config_.vocab_size, 0.0f);
+    for (int v = 0; v < config_.vocab_size; ++v) {
+        const auto& emb = weights_.token_embeddings[v];
+        float dot = 0.0f;
+        for (size_t i = 0; i < d; ++i) dot += last_h[i] * emb[i];
+        logits[v] = dot;
+    }
+    return logits;
+}
+
+std::string MiniTransformer::generate_v4(
+    const std::string& prompt, BPETokenizer& tokenizer, int max_tokens,
+    float temperature, int top_k, float top_p, float rep_penalty,
+    uint32_t seed, const std::function<void(const std::string&)>& on_token) {
+    std::vector<int> tokens = tokenizer.encode(prompt);
+    tokens.insert(tokens.begin(), tokenizer.get_bos_token());
+    if (tokens.size() >= static_cast<size_t>(config_.max_seq_length))
+        throw std::invalid_argument("Prompt exceeds model context");
+
+    std::mt19937 rng(seed != 0 ? seed : std::random_device{}());
+    const int eos = tokenizer.get_eos_token();
+    const int bos = tokenizer.get_bos_token();
+    std::vector<Matrix> k_cache, v_cache;
+    std::vector<int> generated;
+    std::unordered_set<int> seen(tokens.begin(), tokens.end());
+
+    // Prefill entire prompt once into KV cache.
+    std::vector<float> logits = forward_v4_cached_logits(tokens, 0, k_cache, v_cache);
+    size_t pos = tokens.size();
+
+    for (int step = 0; step < max_tokens; ++step) {
+        // Apply HuggingFace/PyTorch-style repetition penalty over recent context + generated tokens.
+        if (rep_penalty > 1.0f) {
+            for (int id : seen) {
+                if (id >= 0 && id < static_cast<int>(logits.size())) {
+                    logits[id] = (logits[id] < 0.0f) ? (logits[id] * rep_penalty) : (logits[id] / rep_penalty);
+                }
+            }
+        }
+        // Mask PAD/BOS.
+        if (logits.size() > 0) logits[0] = -1e30f;
+        if (bos >= 0 && bos < static_cast<int>(logits.size())) logits[bos] = -1e30f;
+
+        int next_token = 0;
+        if (temperature <= 0.0f) {
+            next_token = static_cast<int>(std::max_element(logits.begin(), logits.end()) - logits.begin());
+        } else {
+            const float inv_t = 1.0f / temperature;
+            std::vector<std::pair<float, int>> ranked;
+            ranked.reserve(logits.size());
+            for (size_t i = 0; i < logits.size(); ++i) ranked.emplace_back(logits[i] * inv_t, static_cast<int>(i));
+            if (top_k > 0 && static_cast<size_t>(top_k) < ranked.size()) {
+                std::partial_sort(ranked.begin(), ranked.begin() + top_k, ranked.end(),
+                                  [](const auto& a, const auto& b) { return a.first > b.first; });
+                ranked.resize(top_k);
+            } else {
+                std::sort(ranked.begin(), ranked.end(),
+                          [](const auto& a, const auto& b) { return a.first > b.first; });
+            }
+            const float max_s = ranked.front().first;
+            double sum = 0.0;
+            for (auto& item : ranked) {
+                item.first = std::exp(item.first - max_s);
+                sum += item.first;
+            }
+            double cum = 0.0;
+            size_t keep = 0;
+            do { cum += ranked[keep++].first; } while (keep < ranked.size() && cum / sum < top_p);
+            std::uniform_real_distribution<double> dist(0.0, cum);
+            double draw = dist(rng);
+            next_token = ranked[keep - 1].second;
+            for (size_t i = 0; i < keep; ++i) {
+                draw -= ranked[i].first;
+                if (draw <= 0.0) { next_token = ranked[i].second; break; }
+            }
+        }
+
+        if (next_token == eos || next_token == 0) break;
+        generated.push_back(next_token);
+        seen.insert(next_token);
+        if (on_token) on_token(tokenizer.decode({next_token}));
+        if (pos + 1 >= static_cast<size_t>(config_.max_seq_length)) break;
+        logits = forward_v4_cached_logits({next_token}, pos, k_cache, v_cache);
+        ++pos;
+    }
+    return tokenizer.decode(generated);
 }
 
 MiniTransformer::Matrix MiniTransformer::reference_forward(const std::vector<int>& tokens,
