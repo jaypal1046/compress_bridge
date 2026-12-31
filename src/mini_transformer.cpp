@@ -1123,8 +1123,9 @@ void MiniTransformer::load(const std::string& path) {
 
     int version = 0;
     in.read(reinterpret_cast<char*>(&version), sizeof(version));
-    if (!in || (version != -3 && version != -4)) throw std::runtime_error("Unsupported or legacy model checkpoint; use a fresh state directory");
-    is_v4_ = (version == -4);
+    if (!in || (version != -3 && version != -4 && version != -5)) throw std::runtime_error("Unsupported or legacy model checkpoint; use a fresh state directory");
+    const bool is_q8 = (version == -5);
+    is_v4_ = (version == -4 || version == -5);
     // Read and verify config
     int vocab_size, embedding_dim, num_layers, num_heads, ff_dim, max_seq_length;
     in.read(reinterpret_cast<char*>(&vocab_size), sizeof(int));
@@ -1143,15 +1144,24 @@ void MiniTransformer::load(const std::string& path) {
     if (is_v4_) {
         if ((config_.embedding_dim / config_.num_heads) % 2 != 0)
             throw std::runtime_error("v4 RoPE requires even head dimension");
-        for (int i = 0; i < config_.vocab_size; i++)
-            in.read(reinterpret_cast<char*>(weights_.token_embeddings[i].data()), config_.embedding_dim * sizeof(float));
-        weights_.final_norm_gamma.assign(config_.embedding_dim, 1.0f);
-        in.read(reinterpret_cast<char*>(weights_.final_norm_gamma.data()), config_.embedding_dim * sizeof(float));
         auto read_mat = [&](std::vector<std::vector<float>>& m, int rows, int cols) {
             m.assign(rows, std::vector<float>(cols, 0.0f));
-            for (int i = 0; i < rows; i++)
-                in.read(reinterpret_cast<char*>(m[i].data()), cols * sizeof(float));
+            if (is_q8) {
+                std::vector<int8_t> qbuf(cols);
+                for (int i = 0; i < rows; i++) {
+                    float scale = 1.0f;
+                    in.read(reinterpret_cast<char*>(&scale), sizeof(float));
+                    in.read(reinterpret_cast<char*>(qbuf.data()), cols);
+                    for (int j = 0; j < cols; j++) m[i][j] = static_cast<float>(qbuf[j]) * scale;
+                }
+            } else {
+                for (int i = 0; i < rows; i++)
+                    in.read(reinterpret_cast<char*>(m[i].data()), cols * sizeof(float));
+            }
         };
+        read_mat(weights_.token_embeddings, config_.vocab_size, config_.embedding_dim);
+        weights_.final_norm_gamma.assign(config_.embedding_dim, 1.0f);
+        in.read(reinterpret_cast<char*>(weights_.final_norm_gamma.data()), config_.embedding_dim * sizeof(float));
         for (int l = 0; l < config_.num_layers; l++) {
             auto& layer = weights_.layers[l];
             in.read(reinterpret_cast<char*>(layer.ln1_gamma.data()), config_.embedding_dim * sizeof(float));
@@ -1166,7 +1176,8 @@ void MiniTransformer::load(const std::string& path) {
         }
         if (!in) throw std::runtime_error("Truncated v4 model: " + path);
         in.close();
-        std::cerr << "[TRANSFORMER] v4 model loaded successfully (Pre-Norm + RoPE + SwiGLU + tied).\n";
+        std::cerr << "[TRANSFORMER] v4 model loaded successfully (" << (is_q8 ? "int8->FP32, " : "")
+                  << "Pre-Norm + RoPE + SwiGLU + tied).\n";
         return;
     }
 

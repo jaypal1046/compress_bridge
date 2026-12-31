@@ -128,7 +128,7 @@ TransformerConfig read_checkpoint_config(const fs::path& path) {
     if (!in) throw std::runtime_error("Cannot open model: " + path.string());
     int header[7] = {};
     in.read(reinterpret_cast<char*>(header), sizeof(header));
-    if (!in || (header[0] != -3 && header[0] != -4)) throw std::runtime_error("Unsupported or legacy model checkpoint: " + path.string());
+    if (!in || (header[0] != -3 && header[0] != -4 && header[0] != -5)) throw std::runtime_error("Unsupported or legacy model checkpoint: " + path.string());
     TransformerConfig c;
     c.vocab_size = header[1];
     c.embedding_dim = header[2];
