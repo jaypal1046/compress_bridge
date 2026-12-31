@@ -182,19 +182,21 @@ def advance_after_tick(state: dict, session_seconds: float, val_loss: float | No
 
     # Self-healing rollback microtask: compare final val_loss against true all-time best
     # (including this session's best_val_loss so Tick #1 overfitting is still caught!).
+    # Skip Wiki-loss rollback during Stage 4 SFT because validation.txt is Wiki/docs, not Q&A.
+    is_sft_stage = stage.get("id") == "stage4_qa_tuning"
     rollback_triggered = False
-    if session_best_val is not None:
+    if session_best_val is not None and not is_sft_stage:
         if state.get("best_val_loss") is None or session_best_val < state["best_val_loss"]:
             state["best_val_loss"] = round(session_best_val, 4)
     if val_loss is not None:
         prev_best = state.get("best_val_loss")
-        if prev_best is not None and val_loss > prev_best * 1.15:
+        if not is_sft_stage and prev_best is not None and val_loss > prev_best * 1.15:
             rollback_triggered = True
             state["rollback_next"] = True
             state["lr_scale"] = round(max(0.1, float(state.get("lr_scale", 1.0)) * 0.5), 4)
         else:
             state["rollback_next"] = False
-            if prev_best is None or val_loss < prev_best:
+            if not is_sft_stage and (prev_best is None or val_loss < prev_best):
                 state["best_val_loss"] = round(val_loss, 4)
 
     advanced = False

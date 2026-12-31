@@ -220,7 +220,7 @@ def sync_checkpoint_dataset(output: Path):
         stage.mkdir()
         for name in present:
             shutil.copyfile(output / name, stage / name)
-        for extra in ("last_weights.bin", "run_summary.json", "dataset_manifest.json", "curriculum_state.json", "seen_hashes.txt", "stream_offsets.json", "source_revision.txt"):
+        for extra in ("last_weights.bin", "pretrain_weights.bin", "run_summary.json", "dataset_manifest.json", "curriculum_state.json", "seen_hashes.txt", "stream_offsets.json", "source_revision.txt"):
             if (output / extra).is_file():
                 shutil.copyfile(output / extra, stage / extra)
         meta = {
@@ -468,14 +468,23 @@ def main():
                 else:
                     train_cmd.extend(["--size", MODEL_SIZE])
                     if device == "cuda":
-                        train_cmd.extend(["--amp", "--grad-accum", grad_accum, "--warmup-steps", "500", "--lr-decay-steps", "200000", "--max-epochs", "3", "--patience", "6"])
+                        is_sft = (run_qa > 0 or run_code_qa > 0) and stage.get("id") == "stage4_qa_tuning"
+                        patience = "0" if is_sft else "6"
+                        train_cmd.extend(["--amp", "--grad-accum", grad_accum, "--warmup-steps", "500", "--lr-decay-steps", "200000", "--max-epochs", "3", "--patience", patience])
                 if prior_ckpt:
                     train_cmd.extend(["--resume", prior_ckpt])
                     if round_idx == 1 and do_rollback:
                         train_cmd.append("--restore-best")
-                if (run_qa > 0 or run_code_qa > 0) and stage.get("id") == "stage4_qa_tuning":
+                is_sft = (run_qa > 0 or run_code_qa > 0) and stage.get("id") == "stage4_qa_tuning"
+                if is_sft:
                     train_cmd.append("--sft-mode")
                 run(*train_cmd)
+                if is_sft and (output / "last_weights.bin").is_file():
+                    pretrain_bak = output / "pretrain_weights.bin"
+                    if not pretrain_bak.is_file() and (output / "weights.bin").is_file():
+                        shutil.copyfile(output / "weights.bin", pretrain_bak)
+                    shutil.copyfile(output / "last_weights.bin", output / "weights.bin")
+                    print("[sft] Promoted last_weights.bin -> weights.bin (backup in pretrain_weights.bin).", flush=True)
                 safe_remove(tokens, "tokenized training files")
                 total_rounds_done += 1
 

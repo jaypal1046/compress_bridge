@@ -608,7 +608,8 @@ def training(args):
         auto_recover = (
             args.restore_best
             or (
-                last_metric_val is not None
+                not args.sft_mode
+                and last_metric_val is not None
                 and saved_best is not None
                 and math.isfinite(saved_best)
                 and last_metric_val > saved_best * 1.15
