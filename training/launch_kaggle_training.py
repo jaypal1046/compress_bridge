@@ -17,9 +17,9 @@ from pathlib import Path
 
 OWNER = os.environ.get("KAGGLE_OWNER", "jaypal1046")
 REPO = os.environ.get("CB_REPO", "jaypal1046/compress_bridge")
-BRANCH = os.environ.get("CB_BRANCH", "main")
-KERNEL = os.environ.get("KAGGLE_KERNEL", f"{OWNER}/compress-bridge-v3-auto-train")
-CHECKPOINT = os.environ.get("CB_CHECKPOINT_DATASET", f"{OWNER}/compress-bridge-v4-checkpoints")
+BRANCH = os.environ.get("CB_BRANCH", "sprout")
+KERNEL = os.environ.get("KAGGLE_KERNEL", f"{OWNER}/compress-bridge-sprout-auto-train")
+CHECKPOINT = os.environ.get("CB_CHECKPOINT_DATASET", f"{OWNER}/compress-bridge-sprout-checkpoints")
 REQUIRED_FILES = ("last.pt", "weights.bin", "tokenizer.bin", "validation.txt", "metrics.json", "TRAINING_STATUS.md")
 OPTIONAL_FILES = ("last_weights.bin", "pretrain_weights.bin", "run_summary.json", "dataset_manifest.json", "curriculum_state.json", "seen_hashes.txt", "stream_offsets.json", "source_revision.txt")
 QUEUE_TIMEOUT_EXIT = 2

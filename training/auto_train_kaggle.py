@@ -23,17 +23,17 @@ import time
 from pathlib import Path
 
 REPO_SLUG = os.environ.get("CB_REPO", "jaypal1046/compress_bridge")
-BRANCH = os.environ.get("CB_BRANCH", "main")
-RESULTS_BRANCH = os.environ.get("CB_RESULTS_BRANCH", "training-results")
-CHECKPOINT_DATASET = os.environ.get("CB_CHECKPOINT_DATASET", "jaypal1046/compress-bridge-v4-checkpoints")
+BRANCH = os.environ.get("CB_BRANCH", "sprout")
+RESULTS_BRANCH = os.environ.get("CB_RESULTS_BRANCH", "sprout-training-results")
+CHECKPOINT_DATASET = os.environ.get("CB_CHECKPOINT_DATASET", "jaypal1046/compress-bridge-sprout-checkpoints")
 
 # 4 hr/night (2 x 2 hr sessions) = 28 hr/week, safely under Kaggle's 30 hr/week GPU quota.
 MAX_SECONDS = int(os.environ.get("CB_MAX_SECONDS", "14400"))
-BATCH_SIZE = int(os.environ.get("CB_BATCH_SIZE", "16"))
-MERGES = int(os.environ.get("CB_MERGES", "7932"))  # 4 special + 256 bytes + 7932 merges = 8,192 vocab
+BATCH_SIZE = int(os.environ.get("CB_BATCH_SIZE", "8"))
+MERGES = int(os.environ.get("CB_MERGES", "16124"))  # 4 special + 256 bytes + 16124 merges = 16,384 vocab
 MODEL_ARCH = os.environ.get("CB_ARCH", "v4")
-MODEL_SIZE = os.environ.get("CB_MODEL_SIZE", "medium")
-LR = os.environ.get("CB_LR", "5e-4")
+MODEL_SIZE = os.environ.get("CB_MODEL_SIZE", "sprout")
+LR = os.environ.get("CB_LR", "3e-4")
 SOURCES = os.environ.get("CB_SOURCES", "wikipedia,rust,go,python,js,typescript,git")
 WIKI_ARTICLES = int(os.environ.get("CB_WIKI_ARTICLES", "120"))
 MAX_CHUNKS = int(os.environ.get("CB_MAX_CHUNKS_PER_SOURCE", "2000"))

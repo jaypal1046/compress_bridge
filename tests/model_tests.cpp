@@ -66,9 +66,10 @@ int main() {
         check(windows[1].input.front() == 3 && windows[2].target.back() == 6, "boundary coverage");
         check(next_token_examples({1}, 2).empty(), "short sequence");
         BPETokenizer tokenizer(300);
-        tokenizer.train({"hello world", "hello world", "hello world"}, 15);
+        tokenizer.train({"hello world", "hello world", "hello world", "hello\nworld", "hello\nworld"}, 15);
         check(tokenizer.decode(tokenizer.encode("hello world")) == "hello world", "tokenizer roundtrip");
-        check(tokenizer.encode("hello world").size() == 1, "BPE must merge across spaces");
+        check(tokenizer.encode("hello world").size() == 2, "BPE uses leading-space word boundaries");
+        check(tokenizer.encode("hello\nworld").size() == 3, "BPE keeps newline separate");
         tokenizer.save("test_tokenizer.bin");
         BPETokenizer loaded;
         loaded.load("test_tokenizer.bin");

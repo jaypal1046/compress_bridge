@@ -513,9 +513,27 @@ def fetch_clean_code_optional(count, offset=0, seen_hashes=None):
             code = _strip_license_header(str(row.get("content", "")))
             if not (120 <= len(code) <= 8000):
                 continue
-            single = " ".join(code.split())
-            if len(single) >= 100:
-                chunk = single[:2400]
+            # Preserve real newlines and indentation for Sprout multi-line code training.
+            normalized = code.replace("\r\n", "\n").replace("\r", "\n")
+            kept_lines = [ln.rstrip() for ln in normalized.split("\n")]
+            while kept_lines and not kept_lines[0].strip():
+                kept_lines.pop(0)
+            while kept_lines and not kept_lines[-1].strip():
+                kept_lines.pop()
+            # Collapse 3+ consecutive blank lines into at most 1 blank line.
+            cleaned_lines = []
+            blanks = 0
+            for ln in kept_lines:
+                if not ln.strip():
+                    blanks += 1
+                    if blanks <= 1:
+                        cleaned_lines.append("")
+                else:
+                    blanks = 0
+                    cleaned_lines.append(ln)
+            formatted = "\n".join(cleaned_lines)
+            if len(formatted) >= 100:
+                chunk = formatted[:2400]
                 if seen_hashes and short_hash(chunk) in seen_hashes:
                     skipped_seen += 1
                     continue
@@ -893,11 +911,13 @@ def build_corpus(args):
 
     _save_offsets(args.output / "stream_offsets.json", offsets)
 
-    # Deduplicate cleanly.
+    # Deduplicate cleanly (preserving newlines & indentation for multi-line code).
     seen = set()
     unique_lines = []
     for line in all_lines:
-        clean = " ".join(line.split())
+        clean = line.strip("\r\n")
+        if "\n" not in clean:
+            clean = " ".join(clean.split())
         min_len = 30 if clean.startswith("<|user|>") else 60
         if len(clean) >= min_len and clean not in seen:
             seen.add(clean)
@@ -962,8 +982,9 @@ def build_corpus(args):
 
     train_path = args.output / "train.txt"
     val_path = args.output / "validation.txt"
-    train_bytes = ("\n".join(unique_lines) + "\n").encode("utf-8")
-    val_bytes = ("\n".join(val_lines) + "\n").encode("utf-8")
+    doc_sep = "\x1e" if any("\n" in l for l in unique_lines) else "\n"
+    train_bytes = (doc_sep.join(unique_lines) + doc_sep).encode("utf-8")
+    val_bytes = (doc_sep.join(val_lines) + doc_sep).encode("utf-8")
     train_path.write_bytes(train_bytes)
     val_path.write_bytes(val_bytes)
 

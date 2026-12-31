@@ -81,11 +81,22 @@ void BPETokenizer::train(const std::vector<std::string>& texts, int num_merges) 
         int doc_start = static_cast<int>(tok.size());
         for (size_t i = 0; i < text.size(); ++i) {
             unsigned char byte = static_cast<unsigned char>(text[i]);
+            unsigned char prev_byte = i > 0 ? static_cast<unsigned char>(text[i - 1]) : 0;
+            // GPT-2/Llama-style leading-space & newline-preserving pre-token boundaries:
+            // - A space starts a new token when preceded by a non-space (attaches spaces to word fronts).
+            // - Newlines (\n, \r) never merge into adjacent words or spaces.
+            bool break_boundary = (i == 0) ||
+                                  (byte == ' ' && prev_byte != ' ') ||
+                                  (byte == '\n' || byte == '\r') ||
+                                  (prev_byte == '\n' || prev_byte == '\r');
             int id = 4 + static_cast<int>(byte);  // base bytes occupy IDs [4..259]
             int idx = static_cast<int>(tok.size());
             tok.push_back(id);
-            prev_idx.push_back(i == 0 ? -1 : idx - 1);
-            next_idx.push_back(i + 1 == text.size() ? -1 : idx + 1);
+            prev_idx.push_back(break_boundary ? -1 : idx - 1);
+            if (!break_boundary) {
+                next_idx[idx - 1] = idx;
+            }
+            next_idx.push_back(-1);
             alive.push_back(1);
         }
         (void)doc_start;
