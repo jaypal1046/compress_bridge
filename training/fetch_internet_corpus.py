@@ -783,6 +783,54 @@ def fetch_ultrachat_optional(count, offset=0, seen_hashes=None):
     }, new_cursor
 
 
+def fetch_math_optional(count, offset=0, seen_hashes=None):
+    """Fetch clean step-by-step math & reasoning text (SmolLM FineMath-4plus)."""
+    try:
+        from datasets import load_dataset
+    except ImportError:
+        return [], {"source": "HuggingFaceTB/finemath", "skipped": True, "chunks": 0}, offset
+    try:
+        ds = load_dataset("HuggingFaceTB/finemath", "finemath-4plus", split="train", streaming=True)
+    except Exception as exc:
+        print(f"[finemath] failed to load dataset: {exc}", flush=True)
+        return [], {"source": "HuggingFaceTB/finemath", "error": str(exc), "chunks": 0}, offset
+    ds, it, used_offset, mode = _open_stream(ds, offset)
+    lines = []
+    rows_read = 0
+    skipped_seen = 0
+    try:
+        for row in it:
+            rows_read += 1
+            text = " ".join(str(row.get("text", "")).split())
+            if 160 <= len(text) <= 3200:
+                chunk = text[:2400]
+                if seen_hashes and short_hash(chunk) in seen_hashes:
+                    skipped_seen += 1
+                    continue
+                lines.append(chunk)
+                if len(lines) >= count:
+                    break
+    finally:
+        if hasattr(it, "close"):
+            try:
+                it.close()
+            except Exception:
+                pass
+        new_cursor = _save_stream_cursor(ds, used_offset, rows_read, bool(lines))
+        del it, ds
+        gc.collect()
+    return lines, {
+        "source": "HuggingFaceTB/finemath (finemath-4plus)",
+        "license": "ODC-By",
+        "chunks": len(lines),
+        "rows_read": rows_read,
+        "skipped_seen": skipped_seen,
+        "mode": mode,
+        "cursor_start": _cursor_label(offset),
+        "cursor_end": _cursor_label(new_cursor),
+    }, new_cursor
+
+
 def load_identity_sft_lines():
     """Load curated local identity / greeting / core-fact SFT pairs for Pebble."""
     path = Path(__file__).resolve().parent / "pebble_identity_sft.txt"
@@ -859,6 +907,13 @@ def build_corpus(args):
     # Seed default offsets past Version #6/#7's first pass when upgrading from an older checkpoint without stream_offsets.json.
     if seen_hashes and not offsets:
         offsets = {"fineweb_edu": 15000, "clean_code": 2500, "code_qa": 800, "tinystories": 0, "qa": 0}
+
+    if args.include_math > 0:
+        math_lines, mmeta, new_moff = fetch_math_optional(args.include_math, offset=offsets.get("finemath", 0), seen_hashes=seen_hashes)
+        offsets["finemath"] = new_moff
+        all_lines.extend(math_lines)
+        source_meta["finemath"] = mmeta
+        print(f"[finemath] {len(math_lines)} fresh chunks (mode={mmeta.get('mode')}, skipped_seen={mmeta.get('skipped_seen', 0)}, cursor={mmeta.get('cursor_start')} -> {mmeta.get('cursor_end')})", flush=True)
 
     if args.include_fineweb > 0:
         fw_lines, meta, new_off = fetch_fineweb_edu_optional(args.include_fineweb, offset=offsets.get("fineweb_edu", 0), seen_hashes=seen_hashes)
@@ -1018,6 +1073,7 @@ def main(argv=None):
     p.add_argument("--reuse-validation", type=Path, help="Existing frozen validation.txt to keep loss comparable across runs")
     p.add_argument("--seen-file", type=Path, help="Prior seen_hashes.txt to prioritize unseen chunks across nights")
     p.add_argument("--offsets-file", type=Path, help="Prior stream_offsets.json so HF streams resume where last night left off")
+    p.add_argument("--include-math", type=int, default=0, help="Optional number of FineMath-4plus chunks (clean math & reasoning)")
     p.add_argument("--include-fineweb", type=int, default=0, help="Optional number of FineWeb-Edu chunks to mix in")
     p.add_argument("--include-code", type=int, default=0, help="Optional number of clean Python code chunks (codeparrot-clean)")
     p.add_argument("--include-code-qa", type=int, default=0, help="Optional number of multi-language coding Q&A pairs (Magicoder-OSS-Instruct-75K)")
@@ -1027,7 +1083,7 @@ def main(argv=None):
     p.add_argument("--allow-replay-only", action="store_true", help="Allow training even when 0 unseen fresh chunks were fetched")
     args = p.parse_args(argv)
     build_corpus(args)
-    if args.include_tinystories > 0 or args.include_fineweb > 0 or args.include_code > 0 or args.include_code_qa > 0 or args.include_qa > 0:
+    if args.include_math > 0 or args.include_tinystories > 0 or args.include_fineweb > 0 or args.include_code > 0 or args.include_code_qa > 0 or args.include_qa > 0:
         # Workaround for HuggingFace datasets/pyarrow streaming thread deadlock on interpreter exit
         # (observed on Kaggle Version #4: '[Errno 9] Bad file descriptor' hung for 2.5 hr until SIGKILL).
         import sys

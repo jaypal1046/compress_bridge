@@ -38,6 +38,7 @@ SOURCES = os.environ.get("CB_SOURCES", "wikipedia,rust,go,python,js,typescript,g
 WIKI_ARTICLES = int(os.environ.get("CB_WIKI_ARTICLES", "120"))
 MAX_CHUNKS = int(os.environ.get("CB_MAX_CHUNKS_PER_SOURCE", "2000"))
 TINYSTORIES = int(os.environ.get("CB_INCLUDE_TINYSTORIES", "0"))
+INCLUDE_MATH = int(os.environ.get("CB_INCLUDE_MATH", "2000"))
 USE_CURRICULUM = os.environ.get("CB_USE_CURRICULUM", "1") == "1"
 PUSH_RESULTS = os.environ.get("CB_PUSH_RESULTS", "1") == "1"
 SYNC_DATASET = os.environ.get("CB_SYNC_DATASET", "1") == "1"
@@ -419,6 +420,7 @@ def main():
                     "--wiki-articles", str(round_wiki),
                     "--max-chunks-per-source", str(round_chunks),
                     "--include-fineweb", str(run_fineweb),
+                    "--include-math", str(INCLUDE_MATH if run_fineweb > 0 else 0),
                     "--include-code", str(run_code),
                     "--include-code-qa", str(run_code_qa),
                     "--include-tinystories", str(run_tinystories),
