@@ -575,9 +575,19 @@ def training(args):
     for name in ("train_tokens.bin", "validation_tokens.bin", "tokenizer.bin"):
         digest.update((args.data / name).read_bytes())
     data_hash = digest.hexdigest()
+    if device.type == "cuda":
+        torch.set_float32_matmul_precision("high")
+        torch.backends.cudnn.benchmark = True
     raw_model = build_model(arch, config, dropout=dropout).to(device)
     model = DDP(raw_model, device_ids=[device.index]) if (ddp and device.type == "cuda") else raw_model
-    opt = torch.optim.AdamW(raw_model.parameters(), lr=args.lr, weight_decay=0.01)
+    adamw_kwargs = {"lr": args.lr, "betas": (0.9, 0.95), "weight_decay": 0.01}
+    if device.type == "cuda":
+        try:
+            opt = torch.optim.AdamW(raw_model.parameters(), fused=True, **adamw_kwargs)
+        except (TypeError, RuntimeError):
+            opt = torch.optim.AdamW(raw_model.parameters(), **adamw_kwargs)
+    else:
+        opt = torch.optim.AdamW(raw_model.parameters(), **adamw_kwargs)
     use_amp = bool(args.amp and device.type == "cuda")
     if args.amp and device.type != "cuda" and is_main:
         print("Note: --amp requested on CPU; running in FP32.", flush=True)
