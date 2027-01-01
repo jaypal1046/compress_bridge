@@ -32,7 +32,7 @@
 set -euo pipefail
 
 REPO_SLUG="${CB_REPO:-jaypal1046/compress_bridge}"
-BRANCH="${CB_BRANCH:-sprout}"
+BRANCH="${CB_BRANCH:-main}"
 CHECKPOINT_DATASET="${CB_CHECKPOINT_DATASET:-jaypal1046/compress-bridge-sprout-checkpoints}"
 DATASET_TAIL="${CHECKPOINT_DATASET##*/}"
 MAX_SECONDS="${CB_MAX_SECONDS:-12600}"

@@ -23,7 +23,7 @@ import time
 from pathlib import Path
 
 REPO_SLUG = os.environ.get("CB_REPO", "jaypal1046/compress_bridge")
-BRANCH = os.environ.get("CB_BRANCH", "sprout")
+BRANCH = os.environ.get("CB_BRANCH", "main")
 RESULTS_BRANCH = os.environ.get("CB_RESULTS_BRANCH", "sprout-training-results")
 CHECKPOINT_DATASET = os.environ.get("CB_CHECKPOINT_DATASET", "jaypal1046/compress-bridge-sprout-checkpoints")
 
@@ -38,7 +38,7 @@ SOURCES = os.environ.get("CB_SOURCES", "wikipedia,rust,go,python,js,typescript,g
 WIKI_ARTICLES = int(os.environ.get("CB_WIKI_ARTICLES", "120"))
 MAX_CHUNKS = int(os.environ.get("CB_MAX_CHUNKS_PER_SOURCE", "2000"))
 TINYSTORIES = int(os.environ.get("CB_INCLUDE_TINYSTORIES", "0"))
-INCLUDE_MATH = int(os.environ.get("CB_INCLUDE_MATH", "2000"))
+INCLUDE_MATH = int(os.environ.get("CB_INCLUDE_MATH", "10000"))
 USE_CURRICULUM = os.environ.get("CB_USE_CURRICULUM", "1") == "1"
 PUSH_RESULTS = os.environ.get("CB_PUSH_RESULTS", "1") == "1"
 SYNC_DATASET = os.environ.get("CB_SYNC_DATASET", "1") == "1"
