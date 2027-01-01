@@ -13,13 +13,20 @@
 namespace fs = std::filesystem;
 
 std::vector<std::string> read_documents(const fs::path& path) {
-    std::ifstream in(path);
+    std::ifstream in(path, std::ios::binary);
     if (!in) throw std::runtime_error("Cannot read corpus: " + path.string());
+    std::string raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    const char delim = (raw.find('\x1e') != std::string::npos) ? '\x1e' : '\n';
     std::set<std::string> unique;
-    std::string line;
-    while (std::getline(in, line)) {
-        if (!line.empty() && line.back() == '\r') line.pop_back();
-        if (line.find_first_not_of(" \t") != std::string::npos) unique.insert(line);
+    std::size_t start = 0;
+    while (start <= raw.size()) {
+        std::size_t end = raw.find(delim, start);
+        if (end == std::string::npos) end = raw.size();
+        std::string doc = raw.substr(start, end - start);
+        if (!doc.empty() && doc.back() == '\r') doc.pop_back();
+        if (doc.find_first_not_of(" \t\r\n") != std::string::npos) unique.insert(doc);
+        if (end == raw.size()) break;
+        start = end + 1;
     }
     return {unique.begin(), unique.end()};
 }
