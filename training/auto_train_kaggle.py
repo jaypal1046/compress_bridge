@@ -226,7 +226,7 @@ def sync_checkpoint_dataset(output: Path):
                 shutil.copyfile(output / extra, stage / extra)
         meta = {
             "id": CHECKPOINT_DATASET,
-            "title": "Compress Bridge v4 checkpoints",
+            "title": "Compress Bridge Sprout Checkpoints",
             "licenses": [{"name": "other"}],
             "description": "Private resumable Compress Bridge v4 (Pre-Norm + RoPE + SwiGLU + tied) training checkpoints.",
         }

@@ -580,14 +580,7 @@ def training(args):
         torch.backends.cudnn.benchmark = True
     raw_model = build_model(arch, config, dropout=dropout).to(device)
     model = DDP(raw_model, device_ids=[device.index]) if (ddp and device.type == "cuda") else raw_model
-    adamw_kwargs = {"lr": args.lr, "betas": (0.9, 0.95), "weight_decay": 0.01}
-    if device.type == "cuda":
-        try:
-            opt = torch.optim.AdamW(raw_model.parameters(), fused=True, **adamw_kwargs)
-        except (TypeError, RuntimeError):
-            opt = torch.optim.AdamW(raw_model.parameters(), **adamw_kwargs)
-    else:
-        opt = torch.optim.AdamW(raw_model.parameters(), **adamw_kwargs)
+    opt = torch.optim.AdamW(raw_model.parameters(), lr=args.lr, betas=(0.9, 0.95), weight_decay=0.01)
     use_amp = bool(args.amp and device.type == "cuda")
     if args.amp and device.type != "cuda" and is_main:
         print("Note: --amp requested on CPU; running in FP32.", flush=True)
