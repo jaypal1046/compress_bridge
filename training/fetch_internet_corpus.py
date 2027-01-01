@@ -783,6 +783,117 @@ def fetch_ultrachat_optional(count, offset=0, seen_hashes=None):
     }, new_cursor
 
 
+def fetch_cosmopedia_optional(count, offset=0, seen_hashes=None):
+    """Fetch SmolLM synthetic textbooks & clear explanations (cosmopedia-v2)."""
+    try:
+        from datasets import load_dataset
+    except ImportError:
+        return [], {"source": "HuggingFaceTB/smollm-corpus (cosmopedia-v2)", "skipped": True, "chunks": 0}, offset
+    try:
+        ds = load_dataset("HuggingFaceTB/smollm-corpus", "cosmopedia-v2", split="train", streaming=True)
+    except Exception as exc:
+        print(f"[cosmopedia] failed to load dataset: {exc}", flush=True)
+        return [], {"source": "HuggingFaceTB/smollm-corpus (cosmopedia-v2)", "error": str(exc), "chunks": 0}, offset
+    ds, it, used_offset, mode = _open_stream(ds, offset)
+    lines = []
+    rows_read = 0
+    skipped_seen = 0
+    try:
+        for row in it:
+            rows_read += 1
+            text = " ".join(str(row.get("text", "")).split())
+            if len(text) < 200:
+                continue
+            for i in range(0, min(len(text), 4800), 2200):
+                chunk = text[i:i + 2200].strip()
+                if len(chunk) < 180:
+                    continue
+                if seen_hashes and short_hash(chunk) in seen_hashes:
+                    skipped_seen += 1
+                    continue
+                lines.append(chunk)
+                if len(lines) >= count:
+                    break
+            if len(lines) >= count:
+                break
+    finally:
+        if hasattr(it, "close"):
+            try:
+                it.close()
+            except Exception:
+                pass
+        new_cursor = _save_stream_cursor(ds, used_offset, rows_read, bool(lines))
+        del it, ds
+        gc.collect()
+    return lines, {
+        "source": "HuggingFaceTB/smollm-corpus (cosmopedia-v2)",
+        "license": "Apache-2.0",
+        "chunks": len(lines),
+        "rows_read": rows_read,
+        "skipped_seen": skipped_seen,
+        "mode": mode,
+        "cursor_start": _cursor_label(offset),
+        "cursor_end": _cursor_label(new_cursor),
+    }, new_cursor
+
+
+def fetch_wiki_hf_optional(count, offset=0, seen_hashes=None):
+    """Fetch full English Wikipedia via fast Parquet streaming (6.4M articles)."""
+    try:
+        from datasets import load_dataset
+    except ImportError:
+        return [], {"source": "wikimedia/wikipedia (20231101.en)", "skipped": True, "chunks": 0}, offset
+    try:
+        ds = load_dataset("wikimedia/wikipedia", "20231101.en", split="train", streaming=True)
+    except Exception as exc:
+        print(f"[wikipedia_hf] failed to load dataset: {exc}", flush=True)
+        return [], {"source": "wikimedia/wikipedia (20231101.en)", "error": str(exc), "chunks": 0}, offset
+    ds, it, used_offset, mode = _open_stream(ds, offset)
+    lines = []
+    rows_read = 0
+    skipped_seen = 0
+    try:
+        for row in it:
+            rows_read += 1
+            title = " ".join(str(row.get("title", "")).split())
+            text = " ".join(str(row.get("text", "")).split())
+            if len(text) < 250:
+                continue
+            prefix = f"{title}: " if title else ""
+            for i in range(0, min(len(text), 4400), 2100):
+                body = text[i:i + 2100].strip()
+                if len(body) < 180:
+                    continue
+                chunk = (prefix + body)[:2300]
+                if seen_hashes and short_hash(chunk) in seen_hashes:
+                    skipped_seen += 1
+                    continue
+                lines.append(chunk)
+                if len(lines) >= count:
+                    break
+            if len(lines) >= count:
+                break
+    finally:
+        if hasattr(it, "close"):
+            try:
+                it.close()
+            except Exception:
+                pass
+        new_cursor = _save_stream_cursor(ds, used_offset, rows_read, bool(lines))
+        del it, ds
+        gc.collect()
+    return lines, {
+        "source": "wikimedia/wikipedia (20231101.en)",
+        "license": "CC-BY-SA-3.0",
+        "chunks": len(lines),
+        "rows_read": rows_read,
+        "skipped_seen": skipped_seen,
+        "mode": mode,
+        "cursor_start": _cursor_label(offset),
+        "cursor_end": _cursor_label(new_cursor),
+    }, new_cursor
+
+
 def fetch_math_optional(count, offset=0, seen_hashes=None):
     """Fetch clean step-by-step math & reasoning text (SmolLM FineMath-4plus)."""
     try:
@@ -907,6 +1018,20 @@ def build_corpus(args):
     # Seed default offsets past Version #6/#7's first pass when upgrading from an older checkpoint without stream_offsets.json.
     if seen_hashes and not offsets:
         offsets = {"fineweb_edu": 15000, "clean_code": 2500, "code_qa": 800, "tinystories": 0, "qa": 0}
+
+    if args.include_cosmopedia > 0:
+        cp_lines, cpmeta, new_cpoff = fetch_cosmopedia_optional(args.include_cosmopedia, offset=offsets.get("cosmopedia", 0), seen_hashes=seen_hashes)
+        offsets["cosmopedia"] = new_cpoff
+        all_lines.extend(cp_lines)
+        source_meta["cosmopedia"] = cpmeta
+        print(f"[cosmopedia] {len(cp_lines)} fresh chunks (mode={cpmeta.get('mode')}, skipped_seen={cpmeta.get('skipped_seen', 0)}, cursor={cpmeta.get('cursor_start')} -> {cpmeta.get('cursor_end')})", flush=True)
+
+    if args.include_wiki_hf > 0:
+        wh_lines, whmeta, new_whoff = fetch_wiki_hf_optional(args.include_wiki_hf, offset=offsets.get("wikipedia_hf", 0), seen_hashes=seen_hashes)
+        offsets["wikipedia_hf"] = new_whoff
+        all_lines.extend(wh_lines)
+        source_meta["wikipedia_hf"] = whmeta
+        print(f"[wikipedia_hf] {len(wh_lines)} fresh chunks (mode={whmeta.get('mode')}, skipped_seen={whmeta.get('skipped_seen', 0)}, cursor={whmeta.get('cursor_start')} -> {whmeta.get('cursor_end')})", flush=True)
 
     if args.include_math > 0:
         math_lines, mmeta, new_moff = fetch_math_optional(args.include_math, offset=offsets.get("finemath", 0), seen_hashes=seen_hashes)
@@ -1073,6 +1198,8 @@ def main(argv=None):
     p.add_argument("--reuse-validation", type=Path, help="Existing frozen validation.txt to keep loss comparable across runs")
     p.add_argument("--seen-file", type=Path, help="Prior seen_hashes.txt to prioritize unseen chunks across nights")
     p.add_argument("--offsets-file", type=Path, help="Prior stream_offsets.json so HF streams resume where last night left off")
+    p.add_argument("--include-cosmopedia", type=int, default=0, help="Optional number of Cosmopedia-v2 synthetic textbook chunks")
+    p.add_argument("--include-wiki-hf", type=int, default=0, help="Optional number of full English Wikipedia chunks (HF Parquet stream)")
     p.add_argument("--include-math", type=int, default=0, help="Optional number of FineMath-4plus chunks (clean math & reasoning)")
     p.add_argument("--include-fineweb", type=int, default=0, help="Optional number of FineWeb-Edu chunks to mix in")
     p.add_argument("--include-code", type=int, default=0, help="Optional number of clean Python code chunks (codeparrot-clean)")
@@ -1083,7 +1210,7 @@ def main(argv=None):
     p.add_argument("--allow-replay-only", action="store_true", help="Allow training even when 0 unseen fresh chunks were fetched")
     args = p.parse_args(argv)
     build_corpus(args)
-    if args.include_math > 0 or args.include_tinystories > 0 or args.include_fineweb > 0 or args.include_code > 0 or args.include_code_qa > 0 or args.include_qa > 0:
+    if args.include_cosmopedia > 0 or args.include_wiki_hf > 0 or args.include_math > 0 or args.include_tinystories > 0 or args.include_fineweb > 0 or args.include_code > 0 or args.include_code_qa > 0 or args.include_qa > 0:
         # Workaround for HuggingFace datasets/pyarrow streaming thread deadlock on interpreter exit
         # (observed on Kaggle Version #4: '[Errno 9] Bad file descriptor' hung for 2.5 hr until SIGKILL).
         import sys
