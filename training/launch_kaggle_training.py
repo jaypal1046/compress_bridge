@@ -99,8 +99,8 @@ subprocess.run([sys.executable, str(boot / "training/auto_train_kaggle.py")], ch
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--max-seconds", type=int, default=14400, help="Nightly GPU training budget (default 14400 = 4h)")
-    parser.add_argument("--batch-size", type=int, default=16)
-    parser.add_argument("--merges", type=int, default=7932)
+    parser.add_argument("--batch-size", type=int, default=4)
+    parser.add_argument("--merges", type=int, default=16124)
     parser.add_argument("--sources", default="wikipedia,rust,go,python,js,typescript,git")
     parser.add_argument("--wiki-articles", type=int, default=120)
     parser.add_argument("--accelerator", default="NvidiaTeslaT4")
@@ -135,7 +135,7 @@ def main():
             has_checkpoint = False if args.smoke else dataset_exists(CHECKPOINT)
             metadata = {
                 "id": KERNEL,
-                "title": "Compress Bridge v3 Auto Train",
+                "title": "Compress Bridge Sprout Auto Train",
                 "code_file": "train.py",
                 "language": "python",
                 "kernel_type": "script",
