@@ -86,7 +86,11 @@ echo ""
 echo "=== Step 1/3: Downloading latest checkpoint from Kaggle ==="
 rm -rf "${INPUT_DIR}"
 mkdir -p "${INPUT_DIR}" "${OUTPUT_DIR}" "${WORK_DIR}"
-kaggle datasets download -d "${CHECKPOINT_DATASET}" -p "${INPUT_DIR}" --unzip --force
+if [[ "${CB_ALLOW_FRESH_START:-0}" == "1" ]]; then
+  kaggle datasets download -d "${CHECKPOINT_DATASET}" -p "${INPUT_DIR}" --unzip --force || echo "[fresh start] Dataset ${CHECKPOINT_DATASET} not found yet — starting brand-new model!"
+else
+  kaggle datasets download -d "${CHECKPOINT_DATASET}" -p "${INPUT_DIR}" --unzip --force
+fi
 echo "Downloaded files in ${INPUT_DIR}:"
 ls -lh "${INPUT_DIR}"
 
