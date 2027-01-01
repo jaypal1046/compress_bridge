@@ -269,7 +269,7 @@ def main():
     else:
         print("No GitHub token found; using public clone (rate-limited).", flush=True)
 
-    hf_token = get_secret("HF_TOKEN", "HUGGINGFACE_HUB_TOKEN", "HUGGINGFACE_TOKEN")
+    hf_token = get_secret("HF_TOKEN", "HF_TOKEN ", "HUGGINGFACE_HUB_TOKEN", "HUGGINGFACE_TOKEN")
     if hf_token:
         os.environ["HF_TOKEN"] = hf_token
         os.environ["HUGGINGFACE_HUB_TOKEN"] = hf_token
